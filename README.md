@@ -178,6 +178,13 @@ curl -s http://127.0.0.1:8766/ui-prompt/<eventId>/screenshot > /tmp/probui.png.b
 9. The popup shows `sending…` then `sent, Claude listening…`, then updates live on every status Claude pushes: `in_progress` / `editing · src/X.tsx` / `✓ done` / `✗ error`.
 10. **Esc** at any time to leave the popup, or click *close*.
 
+### Two modes: code and todo
+
+The `◇ code` / `☑ todo · N` button opens the mode panel (the popup also has the switch).
+
+- **code** (default): each prompt goes to Claude as soon as it is sent, as described above.
+- **todo**: *add to list* (or Cmd/Ctrl + Enter) stores the element and the note in a to-do list, and the probe stays on for the next element. The list survives a reload (localStorage). *send list* sends one prompt per item, in order. With **Send the whole list as one block** checked, the items go out as a single prompt (each item with its selector, page if different, and a short HTML excerpt). A block over the bridge's 4000-character limit drops the excerpts, then is refused rather than truncated. Items already sent leave the list, so a retry after an error never sends one twice. To-do items carry no screenshot.
+
 ## 6. Bridge HTTP API
 
 | Verb | Path | Role |
@@ -239,6 +246,9 @@ To match your design system: search-and-replace those hex values. The mono font 
 
 - `probui.recent_prompts.v1`: list of the last 10 prompts.
 - `probui.capture_enabled.v1`: state of the *Attach a screenshot* checkbox.
+- `probui.flow.v1`: current mode, `code` or `todo`.
+- `probui.todos.v1`: the to-do list not sent yet.
+- `probui.todo_block.v1`: state of the *Send the whole list as one block* checkbox.
 
 ## 8. Security
 

@@ -4,6 +4,10 @@
  * it on stdout for Claude Code. The popup then listens over SSE for the
  * status Claude pushes back. Mounted in dev only from main.tsx; the dynamic
  * import is stripped by `vite build` unless the `VITE_UI_PROBE=1` flag is set.
+ *
+ * Two modes: "code" sends each prompt at once (the original behavior); "todo"
+ * collects element + note pairs in a list, sent later item by item or, as an
+ * option, as one single prompt.
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -18,6 +22,9 @@ const KEY_CAPTURE = 'probui.capture_enabled.v1';
 const KEY_AUTHOR = 'probui.author.v1';
 const KEY_BRIDGE_URL = 'probui.bridge_url.v1';
 const KEY_TOKEN = 'probui.token.v1';
+const KEY_FLOW = 'probui.flow.v1';
+const KEY_TODOS = 'probui.todos.v1';
+const KEY_TODO_BLOCK = 'probui.todo_block.v1';
 
 function bridgeRoot(bridgeUrl: string): string {
   return (bridgeUrl || URL_BRIDGE_DEFAULT).replace(/\/+$/, '');
@@ -82,6 +89,9 @@ export interface UiProbeProps {
 const HTML2CANVAS_CDN = 'https://esm.sh/html2canvas@1.4.1';
 const MAX_RECENT_PROMPTS = 10;
 const HISTORY_POLL_MS = 2000;
+// ui-bridge.mjs keeps only the first 4000 characters of a prompt.
+const PROMPT_LIMIT = 4000;
+const TODO_EXCERPT_CHARS = 300;
 
 type Html2Canvas = (
   el: HTMLElement,
@@ -96,6 +106,65 @@ interface Selection {
 }
 
 type State = 'idle' | 'sending' | 'sent' | 'error';
+type Flow = 'code' | 'todo';
+
+export interface TodoItem {
+  note: string;
+  selector: string;
+  excerpt: string;
+  url: string;
+}
+
+// One prompt for the whole list. The bridge would silently cut it at
+// PROMPT_LIMIT, so a list that does not fit drops its HTML excerpts first,
+// then is refused (null) rather than truncated.
+export function todoBlockPrompt(items: TodoItem[], pageUrl: string): string | null {
+  const render = (withHtml: boolean) =>
+    [
+      `To-do list (${items.length} item${items.length > 1 ? 's' : ''}). Handle every item; each one names the element it applies to.`,
+      ...items.map((item, i) => {
+        const lines = [`${i + 1}. ${item.note}`, `   element: ${item.selector}`];
+        if (item.url !== pageUrl) lines.push(`   page: ${item.url}`);
+        if (withHtml) {
+          const html = item.excerpt.replace(/\s+/g, ' ');
+          lines.push(`   html: ${html.length > TODO_EXCERPT_CHARS ? html.slice(0, TODO_EXCERPT_CHARS) + '…' : html}`);
+        }
+        return lines.join('\n');
+      }),
+    ].join('\n\n');
+  for (const withHtml of [true, false]) {
+    const text = render(withHtml);
+    if (text.length <= PROMPT_LIMIT) return text;
+  }
+  return null;
+}
+
+function FlowSwitch({ flow, onChange }: { flow: Flow; onChange: (flow: Flow) => void }) {
+  return (
+    <div role="radiogroup" aria-label="Probe mode" style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+      <span style={{ fontSize: 11, color: '#92b0fa', fontFamily: '"Kode Mono", monospace', marginRight: 2 }}>
+        mode
+      </span>
+      {(['code', 'todo'] as const).map((f) => (
+        <button
+          key={f}
+          type="button"
+          role="radio"
+          aria-checked={flow === f}
+          data-ui-probe
+          onClick={() => onChange(f)}
+          style={{
+            ...navButtonStyle,
+            background: flow === f ? '#6388e3' : navButtonStyle.background,
+            color: flow === f ? '#030d20' : navButtonStyle.color,
+          }}
+        >
+          {f}
+        </button>
+      ))}
+    </div>
+  );
+}
 
 interface HistoryEvent {
   eventId: string;
@@ -278,7 +347,13 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
   const [state, setState] = useState<State>('idle');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [capture, setCapture] = useState(() => readLocalStorage<boolean>(KEY_CAPTURE, false));
-  const [recents, setRecents] = useState<string[]>(() => readLocalStorage<string[]>(KEY_PROMPTS, []));
+  const [recent, setRecents] = useState<string[]>(() => readLocalStorage<string[]>(KEY_PROMPTS, []));
+  const [flow, setFlow] = useState<Flow>(() => readLocalStorage<Flow>(KEY_FLOW, 'code'));
+  const [todos, setTodos] = useState<TodoItem[]>(() => readLocalStorage<TodoItem[]>(KEY_TODOS, []));
+  const [todoBlock, setTodoBlock] = useState(() => readLocalStorage<boolean>(KEY_TODO_BLOCK, false));
+  const [todoOpen, setTodoOpen] = useState(false);
+  const [todoState, setTodoState] = useState<State>('idle');
+  const [todoMessage, setTodoMessage] = useState('');
   const [authorLocal, setAuthorLocal] = useState(() => readLocalStorage<string>(KEY_AUTHOR, ''));
   const author = authorOverride ?? authorLocal;
   const setAuthor = setAuthorLocal;
@@ -313,6 +388,18 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
   useEffect(() => {
     writeLocalStorage(KEY_TOKEN, token);
   }, [token]);
+
+  useEffect(() => {
+    writeLocalStorage(KEY_FLOW, flow);
+  }, [flow]);
+
+  useEffect(() => {
+    writeLocalStorage(KEY_TODOS, todos);
+  }, [todos]);
+
+  useEffect(() => {
+    writeLocalStorage(KEY_TODO_BLOCK, todoBlock);
+  }, [todoBlock]);
 
   useEffect(() => {
     const kd = (e: KeyboardEvent) => {
@@ -390,6 +477,21 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
     if (child) setSelection(selectionFrom(child));
   }, [selection]);
 
+  const postPrompt = useCallback(
+    (fields: { prompt: string; selector: string; url: string; excerpt: string; screenshot?: string | null }) =>
+      doFetch('/ui-prompt', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          author: author.trim(),
+          viewport: { w: window.innerWidth, h: window.innerHeight },
+          screenshot: null,
+          ...fields,
+        }),
+      }),
+    [author, doFetch],
+  );
+
   const send = useCallback(async () => {
     if (!selection || !prompt.trim()) return;
     setState('sending');
@@ -400,22 +502,16 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
       dataURL = await captureElement(selection.element);
     }
     try {
-      const response = await doFetch('/ui-prompt', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          author: author.trim(),
-          prompt: prompt.trim(),
-          selector: selection.selector,
-          url: window.location.href,
-          excerpt: selection.excerpt,
-          viewport: { w: window.innerWidth, h: window.innerHeight },
-          screenshot: dataURL,
-        }),
+      const response = await postPrompt({
+        prompt: prompt.trim(),
+        selector: selection.selector,
+        url: window.location.href,
+        excerpt: selection.excerpt,
+        screenshot: dataURL,
       });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const body = (await response.json()) as { eventId?: string };
-      const next = [prompt.trim(), ...recents.filter((p) => p !== prompt.trim())].slice(
+      const next = [prompt.trim(), ...recent.filter((p) => p !== prompt.trim())].slice(
         0,
         MAX_RECENT_PROMPTS,
       );
@@ -430,7 +526,66 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
       setState('error');
       setErrorMsg(String(e));
     }
-  }, [selection, prompt, capture, recents, author, doFetch]);
+  }, [selection, prompt, capture, recent, postPrompt]);
+
+  // Todo mode: the note joins the list and the probe stays on for the next element.
+  const addTodo = useCallback(() => {
+    if (!selection || !prompt.trim()) return;
+    const item: TodoItem = {
+      note: prompt.trim(),
+      selector: selection.selector,
+      excerpt: selection.excerpt,
+      url: window.location.href,
+    };
+    setTodos((list) => [...list, item]);
+    setSelection(null);
+    setPrompt('');
+    setTodoState('idle');
+    setTodoMessage('');
+  }, [selection, prompt]);
+
+  const sendTodos = useCallback(async () => {
+    if (todos.length === 0) return;
+    setTodoState('sending');
+    setTodoMessage('');
+    let sent = 0;
+    try {
+      if (todoBlock) {
+        const pageUrl = window.location.href;
+        const text = todoBlockPrompt(todos, pageUrl);
+        if (text === null) {
+          throw new Error(`too long for one block (over ${PROMPT_LIMIT} characters): send item by item`);
+        }
+        const response = await postPrompt({
+          prompt: text,
+          selector: todos.length === 1 && todos[0] ? todos[0].selector : `to-do list (${todos.length} items)`,
+          url: pageUrl,
+          excerpt: '',
+        });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        sent = todos.length;
+      } else {
+        for (const item of todos) {
+          const response = await postPrompt({
+            prompt: item.note,
+            selector: item.selector,
+            url: item.url,
+            excerpt: item.excerpt,
+          });
+          if (!response.ok) throw new Error(`HTTP ${response.status} at item ${sent + 1}`);
+          sent += 1;
+        }
+      }
+      setTodoState('sent');
+      setTodoMessage(todoBlock ? 'sent as one prompt' : `sent ${sent} prompt${sent > 1 ? 's' : ''}`);
+    } catch (e: unknown) {
+      setTodoState('error');
+      setTodoMessage(String(e));
+    } finally {
+      // What already went out leaves the list, so a retry never sends it twice.
+      setTodos((list) => list.slice(sent));
+    }
+  }, [todos, todoBlock, postPrompt]);
 
   const resetAll = useCallback(() => {
     setSelection(null);
@@ -586,11 +741,201 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
     [settingsOpen, mode],
   );
 
+  const todoButton = useMemo(
+    () => (
+      <button
+        type="button"
+        data-ui-probe
+        onClick={() => setTodoOpen((v) => !v)}
+        title="Probe mode and to-do list"
+        style={{
+          position: 'fixed',
+          bottom: 16,
+          right: mode === 'oauth' ? 260 : 370,
+          zIndex: 2147483646,
+          padding: '8px 12px',
+          borderRadius: 999,
+          border: `1px solid ${todoOpen ? '#6388e3' : 'rgba(255,255,255,0.3)'}`,
+          background: todoOpen ? '#6388e3' : 'rgba(10,30,65,0.8)',
+          color: todoOpen ? '#030d20' : '#edf2ff',
+          fontFamily: '"Kode Mono", monospace',
+          fontSize: 12,
+          letterSpacing: '0.04em',
+          textTransform: 'uppercase',
+          cursor: 'pointer',
+          backdropFilter: 'blur(8px)',
+          boxShadow: '0 4px 16px rgba(0,0,0,0.3)',
+        }}
+      >
+        {flow === 'todo' ? `☑ todo · ${todos.length}` : '◇ code'}
+      </button>
+    ),
+    [todoOpen, mode, flow, todos.length],
+  );
+
   return (
     <div data-ui-probe>
       {button}
       {historyButton}
       {settingsButton}
+      {todoButton}
+      {todoOpen && (
+        <aside
+          data-ui-probe
+          role="dialog"
+          aria-label="UI probe to-do list"
+          style={{
+            position: 'fixed',
+            bottom: 72,
+            right: 16,
+            zIndex: 2147483646,
+            width: 420,
+            maxWidth: 'calc(100vw - 32px)',
+            maxHeight: 'calc(100vh - 128px)',
+            overflow: 'auto',
+            padding: 14,
+            borderRadius: 8,
+            border: '1px solid #6388e3',
+            background: 'rgba(3,13,32,0.95)',
+            color: '#edf2ff',
+            fontFamily: 'Lato, system-ui, sans-serif',
+            fontSize: 13,
+            backdropFilter: 'blur(12px)',
+            boxShadow: '0 8px 32px rgba(0,0,0,0.5)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 10,
+          }}
+        >
+          <header style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+            <FlowSwitch flow={flow} onChange={setFlow} />
+            <button
+              type="button"
+              data-ui-probe
+              onClick={() => setTodoOpen(false)}
+              style={{
+                padding: '2px 8px',
+                borderRadius: 4,
+                border: '1px solid rgba(255,255,255,0.2)',
+                background: 'transparent',
+                color: '#edf2ff',
+                cursor: 'pointer',
+                fontSize: 11,
+              }}
+            >
+              close
+            </button>
+          </header>
+          <p style={{ fontSize: 12, color: '#92b0fa', margin: 0 }}>
+            {flow === 'code'
+              ? 'Code: each prompt goes to Claude as soon as you send it.'
+              : 'Todo: click an element, write a note, add it to the list; send the list when ready.'}
+          </p>
+          {todos.length === 0 ? (
+            <p style={{ fontSize: 12, color: '#92b0fa', margin: 0, fontStyle: 'italic' }}>The list is empty.</p>
+          ) : (
+            <ol style={{ margin: 0, paddingLeft: 20, display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {todos.map((item, i) => (
+                <li key={i}>
+                  <div style={{ display: 'flex', alignItems: 'flex-start', gap: 6 }}>
+                    <span style={{ flex: 1, whiteSpace: 'pre-wrap', wordBreak: 'break-word', lineHeight: 1.4 }}>
+                      {item.note}
+                    </span>
+                    <button
+                      type="button"
+                      data-ui-probe
+                      onClick={() => setTodos((list) => list.filter((_, j) => j !== i))}
+                      disabled={todoState === 'sending'}
+                      aria-label={`Remove item ${i + 1}`}
+                      title="Remove"
+                      style={{ ...navButtonStyle, minWidth: 0, padding: '0 6px' }}
+                    >
+                      ✕
+                    </button>
+                  </div>
+                  <div
+                    style={{
+                      fontFamily: '"Kode Mono", monospace',
+                      fontSize: 11,
+                      color: '#92b0fa',
+                      wordBreak: 'break-all',
+                    }}
+                  >
+                    {item.selector}
+                  </div>
+                </li>
+              ))}
+            </ol>
+          )}
+          <label
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 6,
+              fontSize: 11,
+              color: '#92b0fa',
+              cursor: 'pointer',
+              userSelect: 'none',
+            }}
+          >
+            <input
+              type="checkbox"
+              data-ui-probe
+              checked={todoBlock}
+              onChange={(e) => setTodoBlock(e.target.checked)}
+            />
+            Send the whole list as one block (a single prompt)
+          </label>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+            <span
+              style={{
+                fontSize: 11,
+                flex: 1,
+                wordBreak: 'break-word',
+                color: todoState === 'error' ? '#ff4e41' : todoState === 'sent' ? '#78d978' : '#92b0fa',
+              }}
+            >
+              {todoState === 'sending' ? 'sending…' : todoMessage}
+            </span>
+            <button
+              type="button"
+              data-ui-probe
+              onClick={() => setTodos([])}
+              disabled={todos.length === 0 || todoState === 'sending'}
+              style={{
+                padding: '6px 10px',
+                borderRadius: 4,
+                border: '1px solid rgba(255,255,255,0.2)',
+                background: 'transparent',
+                color: '#edf2ff',
+                cursor: todos.length > 0 ? 'pointer' : 'not-allowed',
+                fontSize: 12,
+              }}
+            >
+              clear
+            </button>
+            <button
+              type="button"
+              data-ui-probe
+              onClick={() => void sendTodos()}
+              disabled={todos.length === 0 || todoState === 'sending'}
+              style={{
+                padding: '6px 12px',
+                borderRadius: 4,
+                border: 'none',
+                background: '#6388e3',
+                color: '#030d20',
+                cursor: todos.length > 0 && todoState !== 'sending' ? 'pointer' : 'not-allowed',
+                fontWeight: 600,
+                fontSize: 12,
+                opacity: todos.length === 0 || todoState === 'sending' ? 0.6 : 1,
+              }}
+            >
+              send list
+            </button>
+          </div>
+        </aside>
+      )}
       {settingsOpen && (
         <aside
           data-ui-probe
@@ -950,6 +1295,10 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
               </div>
             </div>
 
+            <div style={{ marginBottom: 8 }}>
+              <FlowSwitch flow={flow} onChange={setFlow} />
+            </div>
+
             {authorOverride ? (
               <div
                 style={{
@@ -995,7 +1344,7 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
               </label>
             )}
 
-            {recents.length > 0 && (
+            {recent.length > 0 && (
               <select
                 data-ui-probe
                 value=""
@@ -1015,7 +1364,7 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
                 }}
               >
                 <option value="">Recent prompts…</option>
-                {recents.map((p, i) => (
+                {recent.map((p, i) => (
                   <option key={i} value={p}>
                     {p.length > 60 ? p.slice(0, 59) + '…' : p}
                   </option>
@@ -1027,11 +1376,16 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
               ref={textareaRef}
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
-              placeholder="What you want here (Cmd+Enter to send)"
+              placeholder={
+                flow === 'todo'
+                  ? 'What to change here (Cmd+Enter to add to the list)'
+                  : 'What you want here (Cmd+Enter to send)'
+              }
               onKeyDown={(e) => {
                 if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
                   e.preventDefault();
-                  void send();
+                  if (flow === 'todo') addTodo();
+                  else void send();
                 }
                 if (e.key === 'Escape') closePopup();
               }}
@@ -1050,26 +1404,29 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
               }}
             />
 
-            <label
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: 6,
-                marginTop: 8,
-                fontSize: 11,
-                color: '#92b0fa',
-                cursor: 'pointer',
-                userSelect: 'none',
-              }}
-            >
-              <input
-                type="checkbox"
-                data-ui-probe
-                checked={capture}
-                onChange={(e) => setCapture(e.target.checked)}
-              />
-              Attach a screenshot (PNG of the element)
-            </label>
+            {/* A to-do item outlives its element, so it carries no screenshot. */}
+            {flow === 'code' && (
+              <label
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  marginTop: 8,
+                  fontSize: 11,
+                  color: '#92b0fa',
+                  cursor: 'pointer',
+                  userSelect: 'none',
+                }}
+              >
+                <input
+                  type="checkbox"
+                  data-ui-probe
+                  checked={capture}
+                  onChange={(e) => setCapture(e.target.checked)}
+                />
+                Attach a screenshot (PNG of the element)
+              </label>
+            )}
 
             <div
               style={{
@@ -1096,7 +1453,8 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
                 {state === 'sending' && 'sending…'}
                 {state === 'sent' && 'sent — cancel to undo'}
                 {state === 'error' && (errorMsg || 'error')}
-                {state === 'idle' && 'Cmd+Enter to send'}
+                {state === 'idle' &&
+                  (flow === 'todo' ? `Cmd+Enter to add · ${todos.length} in the list` : 'Cmd+Enter to send')}
               </span>
               <div style={{ display: 'flex', gap: 6 }}>
                 {state === 'sent' ? (
@@ -1138,7 +1496,7 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
                     <button
                       type="button"
                       data-ui-probe
-                      onClick={() => void send()}
+                      onClick={() => (flow === 'todo' ? addTodo() : void send())}
                       disabled={!prompt.trim() || state === 'sending'}
                       style={{
                         padding: '6px 12px',
@@ -1152,7 +1510,7 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
                         opacity: state === 'sending' ? 0.6 : 1,
                       }}
                     >
-                      send
+                      {flow === 'todo' ? 'add to list' : 'send'}
                     </button>
                   </>
                 )}
