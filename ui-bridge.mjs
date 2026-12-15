@@ -6,70 +6,198 @@
  *   POST /ui-prompt                  create an event, return 201 {eventId}
  *                                    schedules [ui-prompt] on stdout after a
  *                                    GRACE_MS delay so the client can cancel
- *   POST /ui-prompt/<id>/status      Claude pushes {status, message?, filePath?}
+ *   POST /ui-prompt/<id>/status      Claude pushes {status, message?, filePath?, commit?}
+ *                                    status "question" + message asks the author
+ *   POST /ui-prompt/<id>/reply       the author answers a question: {reply};
+ *                                    emits [ui-prompt-reply] on stdout
  *   POST /ui-prompt/<id>/cancel      front cancels; if still inside the grace
  *                                    window, [ui-prompt] is never emitted and
  *                                    Claude never sees the prompt. If already
  *                                    dispatched, [ui-prompt-cancel] is emitted
- *                                    so Claude can bail out.
+ *                                    so Claude can bail out. Returns
+ *                                    200 {eventId, canceled, inGrace}.
  *   GET  /ui-prompts                 list all events in memory (most recent first)
  *                                    without screenshots — used by the history
  *                                    panel of the UiProbe overlay.
- *   GET  /ui-prompt/<id>/events      SSE stream of status updates
+ *   GET  /ui-prompts/events          SSE stream: one message per change of any
+ *                                    event (same summary as in /ui-prompts)
+ *   GET  /ui-prompt/<id>/events      SSE stream of status updates of one event
  *   GET  /ui-prompt/<id>             current state as JSON (simple polling)
- *   GET  /ui-prompt/<id>/screenshot  attached PNG as a data URL (text/plain)
+ *   GET  /ui-prompt/<id>/screenshot  attached image as a data URL (text/plain);
+ *                                    ?item=<i> for the capture of a block item
  *
- * Run: node ui-bridge.mjs    (port 8766, override with UI_BRIDGE_PORT)
+ * Run: node ui-bridge.mjs
+ * Env: UI_BRIDGE_PORT (8766), UI_BRIDGE_HOST (127.0.0.1), UI_BRIDGE_TOKEN,
+ *      UI_BRIDGE_ORIGINS (replaces the CORS list; empty closes it),
+ *      UI_BRIDGE_EXTRA_ORIGINS (appended to it).
  */
 
 import http from 'node:http';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 
 const PORT = Number(process.env.UI_BRIDGE_PORT) || 8766;
-// Default binds to loopback. Set UI_BRIDGE_HOST=0.0.0.0 to share the bridge
-// across a team ; in that mode a UI_BRIDGE_TOKEN is strongly recommended.
+// Default binds to loopback. Any other host requires UI_BRIDGE_TOKEN.
 const HOST = process.env.UI_BRIDGE_HOST || '127.0.0.1';
 const TOKEN = process.env.UI_BRIDGE_TOKEN || '';
-// Optional comma-separated allowlist appended to the built-in dev origins.
-const EXTRA_ORIGINS = (process.env.UI_BRIDGE_EXTRA_ORIGINS || '')
-  .split(',')
-  .map((s) => s.trim())
-  .filter(Boolean);
+if (!['127.0.0.1', '::1', 'localhost'].includes(HOST) && !TOKEN) {
+  process.stderr.write(`[ui-bridge] refusing to listen on ${HOST} without UI_BRIDGE_TOKEN\n`);
+  process.exit(2);
+}
+
+const originList = (value) =>
+  (value || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
 
 // Common dev-server ports: Vite (5173–5175 and preview 4173), CRA/Next (3000),
 // VS Code Live Server (5500), generic container (8080); both localhost and
-// 127.0.0.1 variants. Append UI_BRIDGE_EXTRA_ORIGINS=... for staging / prod.
+// 127.0.0.1 variants.
+const DEFAULT_ORIGINS = [5173, 5174, 5175, 4173, 3000, 5500, 8080].flatMap((port) => [
+  `http://localhost:${port}`,
+  `http://127.0.0.1:${port}`,
+]);
+// UI_BRIDGE_ORIGINS, when set, replaces the default list: an empty value closes
+// CORS (only a same-host relay, which sends no Origin, can then talk to the
+// bridge). UI_BRIDGE_EXTRA_ORIGINS is appended in every case.
 const ALLOWED_ORIGINS = new Set([
-  'http://localhost:5173',
-  'http://127.0.0.1:5173',
-  'http://localhost:5174',
-  'http://127.0.0.1:5174',
-  'http://localhost:5175',
-  'http://127.0.0.1:5175',
-  'http://localhost:4173',
-  'http://127.0.0.1:4173',
-  'http://localhost:3000',
-  'http://127.0.0.1:3000',
-  'http://localhost:5500',
-  'http://127.0.0.1:5500',
-  'http://localhost:8080',
-  'http://127.0.0.1:8080',
-  ...EXTRA_ORIGINS,
+  ...(process.env.UI_BRIDGE_ORIGINS === undefined
+    ? DEFAULT_ORIGINS
+    : originList(process.env.UI_BRIDGE_ORIGINS)),
+  ...originList(process.env.UI_BRIDGE_EXTRA_ORIGINS),
 ]);
 
 // Volatile store; FIFO-trimmed to MAX_EVENTS. A restart wipes everything.
 const EVENTS = new Map();
 const MAX_EVENTS = 100;
 const BODY_LIMIT = 4 * 1024 * 1024;
+// Total for one event: its own screenshot plus those of its items.
 const SCREENSHOT_LIMIT = 3 * 1024 * 1024;
+const MAX_ITEMS = 50;
+const MAX_REPLIES = 20;
+const COMMIT = /^[0-9a-f]{7,40}$/;
 // Must match the popup's grace window (UiProbe.tsx SENT_GRACE_MS). Claude
 // Code does not see the prompt until this delay has elapsed, so a cancel
 // clicked within the window stops the dispatch entirely.
 const GRACE_MS = 4000;
+const HEARTBEAT_MS = 15000;
+
+// Subscribers of GET /ui-prompts/events.
+const STREAMS = new Set();
+
+const text = (value, max) => (typeof value === 'string' ? value.slice(0, max) : '');
+const size = (value) =>
+  Number.isInteger(value) && value >= 0 && value <= 100000 ? value : null;
+
+function cleanViewport(value) {
+  if (!value || typeof value !== 'object') return null;
+  const w = size(value.w);
+  const h = size(value.h);
+  return w === null || h === null ? null : { w, h };
+}
+
+function cleanContext(value) {
+  if (!value || typeof value !== 'object') return null;
+  return {
+    theme: text(value.theme, 32),
+    lang: text(value.lang, 32),
+    viewport: cleanViewport(value.viewport),
+    title: text(value.title, 200),
+    path: text(value.path, 500),
+  };
+}
+
+function cleanSource(value) {
+  if (!value || typeof value !== 'object') return null;
+  const source = {
+    component: text(value.component, 100),
+    file: text(value.file, 300),
+    line: size(value.line),
+  };
+  return source.component || source.file ? source : null;
+}
+
+// `budget.left` is what remains of SCREENSHOT_LIMIT for this event: a capture
+// that does not fit is dropped, the item stays.
+function cleanScreenshot(value, budget) {
+  if (typeof value !== 'string' || !value.startsWith('data:image/')) return null;
+  if (value.length > budget.left) return null;
+  budget.left -= value.length;
+  return value;
+}
+
+function cleanItems(value, budget) {
+  if (!Array.isArray(value)) return null;
+  const items = value
+    .slice(0, MAX_ITEMS)
+    .filter((item) => item && typeof item === 'object' && typeof item.note === 'string' && item.note)
+    .map((item) => ({
+      note: text(item.note, 4000),
+      selector: text(item.selector, 500),
+      url: text(item.url, 500),
+      excerpt: text(item.excerpt, 2000),
+      source: cleanSource(item.source),
+      screenshot: cleanScreenshot(item.screenshot, budget),
+    }));
+  return items.length > 0 ? items : null;
+}
+
+// What the history shows of an event: no excerpt, no image.
+function summary(evt) {
+  return {
+    eventId: evt.eventId,
+    t: evt.t,
+    author: evt.author || '',
+    prompt: evt.prompt,
+    selector: evt.selector,
+    url: evt.url,
+    status: evt.status,
+    message: evt.message,
+    filePath: evt.filePath,
+    commit: evt.commit,
+    hasScreenshot: !!evt.screenshot,
+    emitted: !!evt.emitted,
+    context: evt.context,
+    source: evt.source,
+    items: evt.items
+      ? evt.items.map((item) => ({
+          note: item.note,
+          selector: item.selector,
+          url: item.url,
+          source: item.source,
+          hasScreenshot: !!item.screenshot,
+        }))
+      : null,
+    replies: evt.replies,
+  };
+}
+
+function sseWrite(res, data) {
+  try {
+    res.write(`data: ${JSON.stringify(data)}\n\n`);
+  } catch {
+    // socket closed on the client; cleaned up in req.on('close')
+  }
+}
+
+// Every change of an event goes to its own subscribers (short form, as before)
+// and to the global stream (full summary).
+function publish(evt) {
+  const state = {
+    status: evt.status,
+    message: evt.message,
+    filePath: evt.filePath,
+    commit: evt.commit,
+    replies: evt.replies,
+  };
+  for (const res of evt.subscribers) sseWrite(res, state);
+  const line = summary(evt);
+  for (const res of STREAMS) sseWrite(res, line);
+}
 
 function emitNew(evt) {
-  // The screenshot never goes to stdout (would flood the Claude chat). We expose
-  // a bool instead, and Claude can fetch the PNG via GET /ui-prompt/<id>/screenshot.
+  // Images never go to stdout (would flood the Claude chat). We expose a bool
+  // instead, and Claude can fetch them via GET /ui-prompt/<id>/screenshot.
   evt.emitted = true;
   // Flip the stored status from 'pending' to 'dispatched' so the history panel
   // can tell apart "waiting on the grace window" from "handed off to Claude".
@@ -87,23 +215,20 @@ function emitNew(evt) {
     viewport: evt.viewport,
     hasScreenshot: !!evt.screenshot,
   };
-  process.stdout.write(`[ui-prompt] ${JSON.stringify(line)}\n`);
-}
-
-function pushToSubscribers(evt, data) {
-  for (const res of evt.subscribers) {
-    try {
-      res.write(`data: ${JSON.stringify(data)}\n\n`);
-    } catch {
-      // socket closed on the client; cleaned up in req.on('close')
-    }
+  if (evt.context) line.context = evt.context;
+  if (evt.source) line.source = evt.source;
+  if (evt.items) {
+    line.items = evt.items.map(({ screenshot, ...item }) => ({ ...item, hasScreenshot: !!screenshot }));
   }
+  process.stdout.write(`[ui-prompt] ${JSON.stringify(line)}\n`);
+  publish(evt);
 }
 
 function corsHeaders(origin) {
-  const allowed = origin && ALLOWED_ORIGINS.has(origin) ? origin : 'http://localhost:5173';
+  if (!origin || !ALLOWED_ORIGINS.has(origin)) return {};
   return {
-    'Access-Control-Allow-Origin': allowed,
+    'Access-Control-Allow-Origin': origin,
+    Vary: 'Origin',
     'Access-Control-Allow-Headers': 'content-type, authorization',
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
     'Access-Control-Max-Age': '600',
@@ -112,9 +237,10 @@ function corsHeaders(origin) {
 
 function checkToken(req, res, origin) {
   if (!TOKEN) return true; // auth off in loopback dev mode
-  const h = req.headers['authorization'] || '';
-  const match = /^Bearer\s+(.+)$/.exec(h);
-  if (!match || match[1] !== TOKEN) {
+  const match = /^Bearer\s+(.+)$/.exec(req.headers['authorization'] || '');
+  const given = Buffer.from(match ? match[1] : '');
+  const expected = Buffer.from(TOKEN);
+  if (!match || given.length !== expected.length || !timingSafeEqual(given, expected)) {
     res.writeHead(401, { 'content-type': 'application/json', ...corsHeaders(origin) });
     res.end(JSON.stringify({ error: 'unauthorized' }));
     return false;
@@ -145,36 +271,47 @@ function respondJSON(res, code, data, origin) {
   res.end(JSON.stringify(data));
 }
 
-async function handleCreate(req, res, origin) {
+// Parsed JSON object of the request, or null once an error answer was sent.
+async function readJSON(req, res, origin, limit) {
   let body;
   try {
-    body = await readBody(req);
+    body = await readBody(req, limit);
   } catch {
-    return respondJSON(res, 413, { error: 'body too large' }, origin);
+    respondJSON(res, 413, { error: 'body too large' }, origin);
+    return null;
   }
-  let data;
   try {
-    data = JSON.parse(body);
+    const data = JSON.parse(body);
+    if (data && typeof data === 'object') return data;
+    respondJSON(res, 400, { error: 'invalid JSON', detail: 'not an object' }, origin);
   } catch (err) {
-    return respondJSON(res, 400, { error: 'invalid JSON', detail: String(err) }, origin);
+    respondJSON(res, 400, { error: 'invalid JSON', detail: String(err) }, origin);
   }
-  const screenshot =
-    typeof data.screenshot === 'string' && data.screenshot.length <= SCREENSHOT_LIMIT
-      ? data.screenshot
-      : null;
+  return null;
+}
+
+async function handleCreate(req, res, origin) {
+  const data = await readJSON(req, res, origin);
+  if (!data) return;
+  const budget = { left: SCREENSHOT_LIMIT };
   const evt = {
     eventId: randomUUID(),
     t: new Date().toISOString(),
-    author: typeof data.author === 'string' ? data.author.slice(0, 80) : '',
-    prompt: typeof data.prompt === 'string' ? data.prompt.slice(0, 4000) : '',
-    selector: typeof data.selector === 'string' ? data.selector.slice(0, 500) : '',
-    url: typeof data.url === 'string' ? data.url.slice(0, 500) : '',
-    excerpt: typeof data.excerpt === 'string' ? data.excerpt.slice(0, 2000) : '',
+    author: text(data.author, 80),
+    prompt: text(data.prompt, 4000),
+    selector: text(data.selector, 500),
+    url: text(data.url, 500),
+    excerpt: text(data.excerpt, 2000),
     viewport: data.viewport && typeof data.viewport === 'object' ? data.viewport : null,
-    screenshot,
+    screenshot: cleanScreenshot(data.screenshot, budget),
+    context: cleanContext(data.context),
+    source: cleanSource(data.source),
+    items: cleanItems(data.items, budget),
     status: 'pending',
     message: '',
     filePath: '',
+    commit: '',
+    replies: [],
     createdAt: Date.now(),
     subscribers: [],
     emitted: false,
@@ -204,35 +341,44 @@ async function handleCreate(req, res, origin) {
     if (evt.status === 'canceled') return;
     emitNew(evt);
   }, GRACE_MS);
+  publish(evt);
   return respondJSON(res, 201, { eventId: evt.eventId }, origin);
 }
 
 async function handleStatus(evt, req, res, origin) {
-  let body;
-  try {
-    body = await readBody(req, 64 * 1024);
-  } catch {
-    return respondJSON(res, 413, { error: 'body too large' }, origin);
-  }
-  let data;
-  try {
-    data = JSON.parse(body);
-  } catch (err) {
-    return respondJSON(res, 400, { error: 'invalid JSON', detail: String(err) }, origin);
-  }
+  const data = await readJSON(req, res, origin, 64 * 1024);
+  if (!data) return;
   if (typeof data.status === 'string') evt.status = data.status.slice(0, 32);
   if (typeof data.message === 'string') evt.message = data.message.slice(0, 1000);
   if (typeof data.filePath === 'string') evt.filePath = data.filePath.slice(0, 500);
-  pushToSubscribers(evt, {
-    status: evt.status,
-    message: evt.message,
-    filePath: evt.filePath,
-  });
+  // The overlay offers to revert this commit: anything that is not a plain
+  // hexadecimal hash is dropped.
+  if (typeof data.commit === 'string' && COMMIT.test(data.commit)) evt.commit = data.commit;
+  publish(evt);
   res.writeHead(204, corsHeaders(origin));
   res.end();
 }
 
-function handleSSE(evt, req, res, origin) {
+async function handleReply(evt, req, res, origin) {
+  const data = await readJSON(req, res, origin, 64 * 1024);
+  if (!data) return;
+  const reply = text(data.reply, 4000).trim();
+  if (!reply) return respondJSON(res, 400, { error: 'empty reply' }, origin);
+  if (evt.status !== 'question') {
+    return respondJSON(res, 409, { error: 'no question pending' }, origin);
+  }
+  const t = new Date().toISOString();
+  evt.replies = [...evt.replies, { t, question: evt.message, reply }].slice(-MAX_REPLIES);
+  evt.status = 'running';
+  evt.message = '';
+  process.stdout.write(
+    `[ui-prompt-reply] ${JSON.stringify({ eventId: evt.eventId, t, author: evt.author, reply })}\n`,
+  );
+  publish(evt);
+  return respondJSON(res, 200, { eventId: evt.eventId, replies: evt.replies.length }, origin);
+}
+
+function openSSE(req, res, origin, onClose) {
   res.writeHead(200, {
     'content-type': 'text/event-stream',
     'cache-control': 'no-cache',
@@ -240,56 +386,43 @@ function handleSSE(evt, req, res, origin) {
     'x-accel-buffering': 'no',
     ...corsHeaders(origin),
   });
-  res.write(
-    `data: ${JSON.stringify({ status: evt.status, message: evt.message, filePath: evt.filePath })}\n\n`,
-  );
-  evt.subscribers.push(res);
-  req.on('close', () => {
+  req.on('close', onClose);
+}
+
+function handleSSE(evt, req, res, origin) {
+  openSSE(req, res, origin, () => {
     evt.subscribers = evt.subscribers.filter((s) => s !== res);
   });
+  sseWrite(res, {
+    status: evt.status,
+    message: evt.message,
+    filePath: evt.filePath,
+    commit: evt.commit,
+    replies: evt.replies,
+  });
+  evt.subscribers.push(res);
 }
 
-function handleGetStatus(evt, res, origin) {
-  return respondJSON(
-    res,
-    200,
-    {
-      eventId: evt.eventId,
-      status: evt.status,
-      message: evt.message,
-      filePath: evt.filePath,
-      hasScreenshot: !!evt.screenshot,
-    },
-    origin,
-  );
+function handleStream(req, res, origin) {
+  openSSE(req, res, origin, () => STREAMS.delete(res));
+  // A first comment so that the client (and any relay) sees the stream open.
+  res.write(': connected\n\n');
+  STREAMS.add(res);
 }
 
-function handleGetScreenshot(evt, res, origin) {
-  if (!evt.screenshot) {
+function handleGetScreenshot(evt, item, res, origin) {
+  const image = item === null ? evt.screenshot : evt.items?.[Number(item)]?.screenshot;
+  if (!image) {
     return respondJSON(res, 404, { error: 'no screenshot for this event' }, origin);
   }
   res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', ...corsHeaders(origin) });
-  res.end(evt.screenshot);
+  res.end(image);
 }
 
 function handleList(res, origin) {
   // Most recent first ; screenshots are omitted (bulky). Only expose a bool
-  // so the UI can show an icon when a PNG is available.
-  const events = [...EVENTS.values()]
-    .sort((a, b) => b.createdAt - a.createdAt)
-    .map((evt) => ({
-      eventId: evt.eventId,
-      t: evt.t,
-      author: evt.author || '',
-      prompt: evt.prompt,
-      selector: evt.selector,
-      url: evt.url,
-      status: evt.status,
-      message: evt.message,
-      filePath: evt.filePath,
-      hasScreenshot: !!evt.screenshot,
-      emitted: !!evt.emitted,
-    }));
+  // so the UI can show an icon when an image is available.
+  const events = [...EVENTS.values()].sort((a, b) => b.createdAt - a.createdAt).map(summary);
   return respondJSON(res, 200, { events }, origin);
 }
 
@@ -304,25 +437,17 @@ function handleCancel(evt, res, origin) {
   }
   evt.status = 'canceled';
   evt.message = 'canceled by user';
-  pushToSubscribers(evt, {
-    status: evt.status,
-    message: evt.message,
-    filePath: evt.filePath,
-  });
+  publish(evt);
   if (evt.emitted) {
     process.stdout.write(
       `[ui-prompt-cancel] ${JSON.stringify({ eventId: evt.eventId, t: new Date().toISOString() })}\n`,
     );
   }
-  res.writeHead(204, corsHeaders(origin));
-  res.end();
+  // inGrace: Claude never saw the prompt, the sender may take it back.
+  return respondJSON(res, 200, { eventId: evt.eventId, canceled: true, inGrace: !evt.emitted }, origin);
 }
 
-const regexStatus = /^\/ui-prompt\/([0-9a-f-]{32,36})\/status$/;
-const regexCancel = /^\/ui-prompt\/([0-9a-f-]{32,36})\/cancel$/;
-const regexEvents = /^\/ui-prompt\/([0-9a-f-]{32,36})\/events$/;
-const regexScreenshot = /^\/ui-prompt\/([0-9a-f-]{32,36})\/screenshot$/;
-const regexEvent = /^\/ui-prompt\/([0-9a-f-]{32,36})$/;
+const regexEvent = /^\/ui-prompt\/([0-9a-f-]{32,36})(?:\/(status|reply|cancel|events|screenshot))?$/;
 
 const server = http.createServer((req, res) => {
   const origin = req.headers.origin;
@@ -332,47 +457,45 @@ const server = http.createServer((req, res) => {
     return;
   }
   if (!checkToken(req, res, origin)) return;
-  const url = req.url || '';
-  if (req.method === 'POST' && url === '/ui-prompt') {
+  const { pathname, searchParams } = new URL(req.url || '/', 'http://bridge');
+  if (req.method === 'POST' && pathname === '/ui-prompt') {
     void handleCreate(req, res, origin);
     return;
   }
-  if (req.method === 'GET' && url === '/ui-prompts') {
+  if (req.method === 'GET' && pathname === '/ui-prompts') {
     return handleList(res, origin);
   }
-  const mStatus = url.match(regexStatus);
-  if (mStatus) {
-    const evt = EVENTS.get(mStatus[1]);
-    if (!evt) return respondJSON(res, 404, { error: 'unknown event' }, origin);
-    if (req.method === 'POST') return void handleStatus(evt, req, res, origin);
+  if (req.method === 'GET' && pathname === '/ui-prompts/events') {
+    return handleStream(req, res, origin);
   }
-  const mCancel = url.match(regexCancel);
-  if (mCancel && req.method === 'POST') {
-    const evt = EVENTS.get(mCancel[1]);
+  const match = pathname.match(regexEvent);
+  if (match) {
+    const evt = EVENTS.get(match[1]);
     if (!evt) return respondJSON(res, 404, { error: 'unknown event' }, origin);
-    return handleCancel(evt, res, origin);
-  }
-  const mEvents = url.match(regexEvents);
-  if (mEvents && req.method === 'GET') {
-    const evt = EVENTS.get(mEvents[1]);
-    if (!evt) return respondJSON(res, 404, { error: 'unknown event' }, origin);
-    return handleSSE(evt, req, res, origin);
-  }
-  const mScreenshot = url.match(regexScreenshot);
-  if (mScreenshot && req.method === 'GET') {
-    const evt = EVENTS.get(mScreenshot[1]);
-    if (!evt) return respondJSON(res, 404, { error: 'unknown event' }, origin);
-    return handleGetScreenshot(evt, res, origin);
-  }
-  const mEvt = url.match(regexEvent);
-  if (mEvt && req.method === 'GET') {
-    const evt = EVENTS.get(mEvt[1]);
-    if (!evt) return respondJSON(res, 404, { error: 'unknown event' }, origin);
-    return handleGetStatus(evt, res, origin);
+    const route = `${req.method} ${match[2] || ''}`;
+    if (route === 'POST status') return void handleStatus(evt, req, res, origin);
+    if (route === 'POST reply') return void handleReply(evt, req, res, origin);
+    if (route === 'POST cancel') return handleCancel(evt, res, origin);
+    if (route === 'GET events') return handleSSE(evt, req, res, origin);
+    if (route === 'GET screenshot') {
+      return handleGetScreenshot(evt, searchParams.get('item'), res, origin);
+    }
+    if (route === 'GET ') return respondJSON(res, 200, summary(evt), origin);
   }
   res.writeHead(404, corsHeaders(origin));
   res.end();
 });
+
+// Keeps idle streams open through proxies that close silent connections.
+setInterval(() => {
+  for (const res of STREAMS) {
+    try {
+      res.write(': ping\n\n');
+    } catch {
+      /* closed; removed on 'close' */
+    }
+  }
+}, HEARTBEAT_MS).unref();
 
 server.listen(PORT, HOST, () => {
   const auth = TOKEN ? 'token required' : 'no auth (loopback)';

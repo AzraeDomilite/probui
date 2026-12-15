@@ -1,0 +1,387 @@
+/*
+ * probui kit stylesheet. Every colour and font of the overlay is a --probui-*
+ * token declared in the block below; the rules after it use tokens only.
+ * To re-theme: override the tokens from the host stylesheet (the block has no
+ * specificity), or ship another uiProbe.css next to UiProbe.tsx.
+ */
+:where(.probui) {
+  --probui-accent: #6388e3;
+  --probui-on-accent: #030d20;
+  --probui-panel: rgba(3, 13, 32, 0.95);
+  --probui-field: rgba(3, 13, 32, 0.8);
+  --probui-chip: rgba(10, 30, 65, 0.8);
+  --probui-ink: #edf2ff;
+  --probui-muted: #92b0fa;
+  --probui-line: rgba(146, 176, 250, 0.3);
+  --probui-success: #78d978;
+  --probui-danger: #ff4e41;
+  --probui-warning: #f5b942;
+  --probui-shadow: rgba(0, 0, 0, 0.5);
+  --probui-font-sans: Lato, system-ui, sans-serif;
+  --probui-font-mono: "Kode Mono", ui-monospace, monospace;
+}
+
+.probui,
+.probui * {
+  box-sizing: border-box;
+}
+
+.probui :focus-visible {
+  outline: 2px solid var(--probui-accent);
+  outline-offset: 2px;
+}
+
+/* Floating buttons: one row anchored bottom right, shrinking on a narrow screen. */
+.probui-dock {
+  position: fixed;
+  bottom: 16px;
+  right: 16px;
+  left: 16px;
+  z-index: 2147483646;
+  display: flex;
+  flex-direction: row-reverse;
+  flex-wrap: wrap-reverse;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.probui-dock-btn {
+  pointer-events: auto;
+  min-width: 0;
+  padding: 8px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--probui-line);
+  background: var(--probui-chip);
+  color: var(--probui-ink);
+  font-family: var(--probui-font-mono);
+  font-size: 12px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  backdrop-filter: blur(8px);
+  box-shadow: 0 4px 16px var(--probui-shadow);
+}
+
+.probui-dock-btn[aria-pressed='true'] {
+  border-color: var(--probui-accent);
+  background: var(--probui-accent);
+  color: var(--probui-on-accent);
+}
+
+/* Side panels and the prompt popup share one spot above the dock. */
+.probui-panel {
+  position: fixed;
+  bottom: 72px;
+  right: 16px;
+  z-index: 2147483646;
+  width: 420px;
+  max-width: calc(100vw - 32px);
+  max-height: calc(100vh - 128px);
+  max-height: calc(100dvh - 128px);
+  overflow: auto;
+  padding: 14px;
+  border-radius: 8px;
+  border: 1px solid var(--probui-accent);
+  background: var(--probui-panel);
+  color: var(--probui-ink);
+  font-family: var(--probui-font-sans);
+  font-size: 13px;
+  line-height: 1.4;
+  backdrop-filter: blur(12px);
+  box-shadow: 0 8px 32px var(--probui-shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.probui-popup {
+  z-index: 2147483647;
+  width: 440px;
+}
+
+.probui-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.probui-row-wrap {
+  flex-wrap: wrap;
+}
+
+.probui-between {
+  justify-content: space-between;
+}
+
+.probui-grow {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.probui-title {
+  font-family: var(--probui-font-mono);
+  font-size: 11px;
+  color: var(--probui-muted);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.probui-mono {
+  font-family: var(--probui-font-mono);
+  font-size: 11px;
+  color: var(--probui-muted);
+  overflow-wrap: anywhere;
+}
+
+.probui-note {
+  margin: 0;
+  font-size: 12px;
+  color: var(--probui-muted);
+}
+
+.probui-note-soft {
+  font-style: italic;
+}
+
+.probui-ink {
+  color: var(--probui-ink);
+}
+
+.probui-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.probui-btn {
+  padding: 6px 10px;
+  border-radius: 4px;
+  border: 1px solid var(--probui-line);
+  background: transparent;
+  color: var(--probui-ink);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.probui-btn-small {
+  padding: 2px 8px;
+  font-size: 11px;
+}
+
+.probui-btn-primary {
+  border-color: var(--probui-accent);
+  background: var(--probui-accent);
+  color: var(--probui-on-accent);
+  font-weight: 600;
+}
+
+.probui-btn-danger {
+  border-color: color-mix(in srgb, var(--probui-danger) 50%, transparent);
+  background: color-mix(in srgb, var(--probui-danger) 15%, transparent);
+  color: var(--probui-danger);
+  font-weight: 600;
+}
+
+.probui-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.probui-nav {
+  min-width: 28px;
+  padding: 4px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--probui-line);
+  background: var(--probui-field);
+  color: var(--probui-muted);
+  font-family: var(--probui-font-mono);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.probui-nav[aria-checked='true'] {
+  background: var(--probui-accent);
+  color: var(--probui-on-accent);
+}
+
+.probui-nav:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.probui-label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-family: var(--probui-font-mono);
+  font-size: 11px;
+  color: var(--probui-muted);
+}
+
+.probui-label-inline {
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+}
+
+.probui-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--probui-muted);
+  cursor: pointer;
+  user-select: none;
+}
+
+.probui-field {
+  width: 100%;
+  min-width: 0;
+  padding: 5px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--probui-line);
+  background: var(--probui-field);
+  color: var(--probui-ink);
+  font-family: inherit;
+  font-size: 12px;
+}
+
+textarea.probui-field {
+  resize: vertical;
+  padding: 8px;
+  font-size: 13px;
+}
+
+.probui-status {
+  font-size: 11px;
+  color: var(--probui-muted);
+}
+
+.probui-status[data-state='error'] {
+  color: var(--probui-danger);
+}
+
+.probui-status[data-state='sent'] {
+  color: var(--probui-success);
+}
+
+.probui-status[data-state='warning'] {
+  color: var(--probui-warning);
+}
+
+.probui-list {
+  margin: 0;
+  padding: 0 0 0 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.probui-list-plain {
+  list-style: none;
+  padding: 0;
+  gap: 8px;
+}
+
+.probui-thumb {
+  display: block;
+  max-width: 96px;
+  max-height: 48px;
+  margin-top: 4px;
+  border: 1px solid var(--probui-line);
+  border-radius: 4px;
+}
+
+.probui-banner {
+  padding: 8px 10px;
+  border-radius: 4px;
+  border: 1px solid var(--probui-line);
+  background: color-mix(in srgb, var(--probui-accent) 12%, transparent);
+  font-size: 12px;
+}
+
+/* One history entry; --probui-tone follows its status. */
+.probui-event {
+  --probui-tone: var(--probui-accent);
+  padding: 10px;
+  border-radius: 4px;
+  border: 1px solid var(--probui-line);
+  background: var(--probui-field);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.probui-event[data-tone='waiting'],
+.probui-event[data-tone='canceled'] {
+  --probui-tone: var(--probui-muted);
+}
+
+.probui-event[data-tone='done'] {
+  --probui-tone: var(--probui-success);
+}
+
+.probui-event[data-tone='error'] {
+  --probui-tone: var(--probui-danger);
+}
+
+.probui-event[data-tone='question'] {
+  --probui-tone: var(--probui-warning);
+  border-color: var(--probui-warning);
+}
+
+.probui-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--probui-tone) 16%, transparent);
+  color: var(--probui-tone);
+  font-family: var(--probui-font-mono);
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.probui-tone {
+  color: var(--probui-tone);
+}
+
+.probui-outline {
+  position: fixed;
+  z-index: 2147483646;
+  border: 2px solid var(--probui-accent);
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--probui-accent) 8%, transparent);
+  pointer-events: none;
+  transition: all 80ms linear;
+}
+
+@media (max-width: 480px) {
+  .probui-dock {
+    bottom: 12px;
+    right: 8px;
+    left: 8px;
+    gap: 6px;
+    flex-wrap: nowrap;
+  }
+
+  .probui-dock-btn {
+    flex: 0 1 auto;
+    padding: 8px 8px;
+    font-size: 10px;
+    letter-spacing: 0;
+  }
+
+  .probui-panel {
+    right: 8px;
+    bottom: 60px;
+    max-width: calc(100vw - 16px);
+  }
+
+  /* 16px keeps a phone browser from zooming on focus. */
+  .probui-field {
+    font-size: 16px;
+  }
+}

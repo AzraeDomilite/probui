@@ -1,16 +1,21 @@
 /*
- * UiProbe: React overlay. Click an element on the page, type a prompt,
- * press Cmd+Enter, and the payload is sent to `ui-bridge.mjs`, which emits
- * it on stdout for Claude Code. The popup then listens over SSE for the
- * status Claude pushes back. Mounted in dev only from main.tsx; the dynamic
- * import is stripped by `vite build` unless the `VITE_UI_PROBE=1` flag is set.
+ * UiProbe: React overlay. Click (or tap) an element on the page, type a prompt,
+ * press Cmd+Enter, and the payload is sent to `ui-bridge.mjs`, which emits it
+ * on stdout for Claude Code. The history panel then follows live the status
+ * Claude pushes back, lets the author answer a question Claude asks, and
+ * offers to revert a change Claude committed. The host mounts it for
+ * developers only, in a root of its own.
  *
- * Two modes: "code" sends each prompt at once (the original behavior); "todo"
- * collects element + note pairs in a list, sent later item by item or, as an
- * option, as one single prompt.
+ * Two modes: "code" sends each prompt at once; "todo" collects element + note
+ * pairs in a list, sent later item by item or, as an option, as one block.
+ *
+ * Look: every colour and font lives in the stylesheet next to this file, as
+ * --probui-* tokens; this file names classes only. Host specifics (CSRF token,
+ * capture library) come in as props.
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import './uiProbe.css';
 
 // Default bridge URL comes from the build (VITE_UI_BRIDGE_URL) but the user
 // can override it at runtime via the popup settings — persisted per browser.
@@ -26,10 +31,6 @@ const KEY_FLOW = 'probui.flow.v1';
 const KEY_TODOS = 'probui.todos.v1';
 const KEY_TODO_BLOCK = 'probui.todo_block.v1';
 
-function bridgeRoot(bridgeUrl: string): string {
-  return (bridgeUrl || URL_BRIDGE_DEFAULT).replace(/\/+$/, '');
-}
-
 function bridgeFetch(
   bridgeUrl: string,
   token: string,
@@ -38,36 +39,44 @@ function bridgeFetch(
 ): Promise<Response> {
   const headers = new Headers(init.headers);
   if (token) headers.set('authorization', `Bearer ${token}`);
-  return fetch(`${bridgeRoot(bridgeUrl)}${path}`, { ...init, headers });
+  return fetch(`${(bridgeUrl || URL_BRIDGE_DEFAULT).replace(/\/+$/, '')}${path}`, { ...init, headers });
 }
 
-// OAuth-backed deployment : the consumer (e.g. a Django site with session
-// cookies) mounts probui with mode='oauth' and endpointBase pointing at a
-// backend relay (same origin). The backend is trusted to inject `author`
-// from the authenticated session before forwarding to the loopback bridge,
-// so the client sends no token and no manual author.
+// Django's default CSRF cookie. A host with another cookie name or another
+// scheme passes its own reader as the `csrfToken` prop.
+function cookieCsrfToken(): string | null {
+  try {
+    const match = document.cookie.match(/(?:^|;\s*)csrftoken=([^;]+)/);
+    return match && match[1] ? decodeURIComponent(match[1]) : null;
+  } catch {
+    return null; // no cookie access, continue without CSRF
+  }
+}
+
+// OAuth-backed deployment : the consumer (e.g. a site with session cookies)
+// mounts probui with mode='oauth' and endpointBase pointing at a backend relay
+// (same origin). The backend is trusted to inject `author` from the
+// authenticated session before forwarding to the loopback bridge, so the
+// client sends no token and no manual author.
 function oauthFetch(
   endpointBase: string,
   path: string,
-  init: RequestInit = {},
+  init: RequestInit,
+  csrfToken: () => string | null,
 ): Promise<Response> {
   const headers = new Headers(init.headers);
-  // Django CSRF : the cookie is readable, the header is required for POST.
-  // Harmless for frameworks that don't check it.
-  try {
-    const match = document.cookie.match(/(?:^|;\s*)csrftoken=([^;]+)/);
-    if (match && match[1] && (init.method || 'GET').toUpperCase() !== 'GET') {
-      headers.set('x-csrftoken', decodeURIComponent(match[1]));
-    }
-  } catch {
-    /* no cookie access, continue without CSRF */
-  }
-  return fetch(`${endpointBase.replace(/\/+$/, '')}${path}`, {
-    ...init,
-    headers,
-    credentials: 'same-origin',
-  });
+  // The header is required for POST by backends that check CSRF, harmless
+  // for the others.
+  const csrf = (init.method || 'GET').toUpperCase() !== 'GET' ? csrfToken() : null;
+  if (csrf) headers.set('x-csrftoken', csrf);
+  return fetch(`${endpointBase}${path}`, { ...init, headers, credentials: 'same-origin' });
 }
+
+// The capture function the host injects: html2canvas has this shape.
+export type CaptureFn = (
+  el: HTMLElement,
+  opts?: { backgroundColor?: string | null; scale?: number; useCORS?: boolean },
+) => Promise<HTMLCanvasElement>;
 
 export interface UiProbeProps {
   // When 'oauth', probui POSTs to a same-origin relay (endpointBase) instead
@@ -77,7 +86,7 @@ export interface UiProbeProps {
   // token are hidden — nothing is user-configurable.
   mode?: 'loopback' | 'oauth';
   // Override the default endpoint. In mode='oauth' this is a relative path
-  // on the same origin (e.g. "/api/advent"). In mode='loopback' it's a
+  // on the same origin (e.g. "/api/tools"). In mode='loopback' it's a
   // full URL to a shared bridge, used as the compile-time fallback when the
   // user hasn't set one in the popup settings.
   endpointBase?: string;
@@ -85,43 +94,76 @@ export interface UiProbeProps {
   // to display the logged-in user's identifier in the history, even though
   // it's the backend that actually stamps the event.
   authorOverride?: string;
+  // mode='oauth' only: returns the CSRF token sent as X-CSRFToken on POST.
+  // Default: the `csrftoken` cookie.
+  csrfToken?: () => string | null;
+  // false removes every screenshot option (nothing is captured, nothing loaded).
+  allowCapture?: boolean;
+  // Loads the capture library on first use. Default: html2canvas from a CDN;
+  // a host that serves its own assets passes
+  // `() => import('html2canvas').then((m) => m.default)`.
+  loadCapture?: () => Promise<CaptureFn>;
 }
+
 const HTML2CANVAS_CDN = 'https://esm.sh/html2canvas@1.4.1';
+const cdnCapture = (): Promise<CaptureFn> =>
+  import(/* @vite-ignore */ HTML2CANVAS_CDN).then(
+    (mod) => (mod.default as CaptureFn) || (mod as unknown as CaptureFn),
+  );
+
 const MAX_RECENT_PROMPTS = 10;
 const HISTORY_POLL_MS = 2000;
 // ui-bridge.mjs keeps only the first 4000 characters of a prompt.
 const PROMPT_LIMIT = 4000;
 const TODO_EXCERPT_CHARS = 300;
+// ui-bridge.mjs keeps at most 50 items of a block.
+const MAX_BLOCK_ITEMS = 50;
+// Characters of data URL one request may carry: a relay in front of the bridge
+// typically refuses a body over 2.5 MB.
+const CAPTURE_BUDGET = 2_000_000;
+const CAPTURE_MAX_SIDE = 1600;
+const COMMIT = /^[0-9a-f]{7,40}$/;
 
-type Html2Canvas = (
-  el: HTMLElement,
-  opts?: { backgroundColor?: string | null; scale?: number; useCORS?: boolean },
-) => Promise<HTMLCanvasElement>;
+export interface Source {
+  component: string;
+  file: string;
+  line: number | null;
+}
 
 interface Selection {
   element: Element;
   selector: string;
   excerpt: string;
   rect: DOMRect;
+  source: Source | null;
 }
 
 type State = 'idle' | 'sending' | 'sent' | 'error';
 type Flow = 'code' | 'todo';
 type Panel = 'history' | 'settings' | 'todo' | null;
 
+// One side panel at a time: opening one closes the others, clicking the open one closes it.
+export function togglePanel(cur: Panel, next: Exclude<Panel, null>): Panel {
+  return cur === next ? null : next;
+}
+
 export interface TodoItem {
   note: string;
   selector: string;
   excerpt: string;
   url: string;
+  source?: Source | null;
+  // In memory only, never in localStorage (see the KEY_TODOS writer).
+  screenshot?: string | null;
 }
 
 const TODO_BLOCK_HEAD = 'To-do list (';
 
-// One prompt for the whole list. The bridge would silently cut it at
-// PROMPT_LIMIT, so a list that does not fit drops its HTML excerpts first,
-// then is refused (null) rather than truncated.
-export function todoBlockPrompt(items: TodoItem[], pageUrl: string): string | null {
+// The text form of a block. The structured `items` of the payload carry the
+// full detail; this text is what the history, a log and a listener that only
+// reads `prompt` see. The bridge keeps PROMPT_LIMIT characters: a list that
+// does not fit drops its HTML excerpts first, then is cut with a marker.
+export function todoBlockPrompt(items: TodoItem[], pageUrl: string): string {
   const render = (withHtml: boolean) =>
     [
       `${TODO_BLOCK_HEAD}${items.length} item${items.length > 1 ? 's' : ''}). Handle every item; each one names the element it applies to.`,
@@ -140,11 +182,12 @@ export function todoBlockPrompt(items: TodoItem[], pageUrl: string): string | nu
     const text = render(withHtml);
     if (text.length <= PROMPT_LIMIT) return text;
   }
-  return null;
+  const tail = '\n\n[cut: the full list is in the items field]';
+  return render(false).slice(0, PROMPT_LIMIT - tail.length) + tail;
 }
 
-// The history shows a block as the first line of each note, not as its first
-// 180 characters (which were only the header). null for any other prompt.
+// The notes of a block prompt, one per entry and without their number; null
+// when the prompt is not a block. Used for events that carry no `items`.
 export function todoBlockNotes(prompt: string): string[] | null {
   if (!prompt.startsWith(TODO_BLOCK_HEAD)) return null;
   return prompt
@@ -153,12 +196,27 @@ export function todoBlockNotes(prompt: string): string[] | null {
     .map((line) => line.replace(/^\d+\. /, ''));
 }
 
+// Which captures of a block fit in one request, in list order. `bare` holds
+// the 1-based numbers of the items sent without theirs.
+export function fitScreenshots(items: TodoItem[], budget = CAPTURE_BUDGET): { items: TodoItem[]; bare: number[] } {
+  let left = budget;
+  const bare: number[] = [];
+  const fitted = items.map((item, i) => {
+    if (!item.screenshot) return item;
+    if (item.screenshot.length <= left) {
+      left -= item.screenshot.length;
+      return item;
+    }
+    bare.push(i + 1);
+    return { ...item, screenshot: null };
+  });
+  return { items: fitted, bare };
+}
+
 function FlowSwitch({ flow, onChange }: { flow: Flow; onChange: (flow: Flow) => void }) {
   return (
-    <div role="radiogroup" aria-label="Probe mode" style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-      <span style={{ fontSize: 11, color: '#92b0fa', fontFamily: '"Kode Mono", monospace', marginRight: 2 }}>
-        mode
-      </span>
+    <div role="radiogroup" aria-label="Probe mode" className="probui-row">
+      <span className="probui-mono">mode</span>
       {(['code', 'todo'] as const).map((f) => (
         <button
           key={f}
@@ -167,11 +225,7 @@ function FlowSwitch({ flow, onChange }: { flow: Flow; onChange: (flow: Flow) => 
           aria-checked={flow === f}
           data-ui-probe
           onClick={() => onChange(f)}
-          style={{
-            ...navButtonStyle,
-            background: flow === f ? '#6388e3' : navButtonStyle.background,
-            color: flow === f ? '#030d20' : navButtonStyle.color,
-          }}
+          className="probui-nav"
         >
           {f}
         </button>
@@ -180,6 +234,20 @@ function FlowSwitch({ flow, onChange }: { flow: Flow; onChange: (flow: Flow) => 
   );
 }
 
+interface HistoryItem {
+  note: string;
+  selector: string;
+  url: string;
+  hasScreenshot?: boolean;
+}
+
+interface HistoryReply {
+  t: string;
+  question: string;
+  reply: string;
+}
+
+// Fields after `emitted` are absent from the answers of an older bridge.
 interface HistoryEvent {
   eventId: string;
   t: string;
@@ -192,31 +260,35 @@ interface HistoryEvent {
   filePath: string;
   hasScreenshot: boolean;
   emitted: boolean;
+  commit?: string;
+  source?: Source | null;
+  items?: HistoryItem[] | null;
+  replies?: HistoryReply[];
 }
 
+// What a list send left at the bridge: one entry per prompt, with the items it carried.
+interface SentPrompt {
+  eventId: string;
+  items: TodoItem[];
+}
+
+// Must match the bridge's GRACE_MS.
 const SENT_GRACE_MS = 4000;
 
-// Pure helper for the status pill color (also used in the history panel).
-// Three canonical states : waiting (cancel window), running (Claude acting),
-// done/error/canceled (terminal). Any custom status Claude pushes is shown
-// verbatim but keeps the 'running' palette.
-function statusTone(status: string, emitted: boolean): { label: string; bg: string; fg: string } {
-  if (!emitted && status === 'pending') {
-    return { label: 'waiting', bg: 'rgba(146,176,250,0.12)', fg: '#92b0fa' };
-  }
-  if (status === 'done' || status === 'ok') {
-    return { label: 'done', bg: 'rgba(120,217,120,0.15)', fg: '#78d978' };
-  }
-  if (status === 'error') {
-    return { label: 'error', bg: 'rgba(255,78,65,0.15)', fg: '#ff4e41' };
-  }
-  if (status === 'canceled') {
-    return { label: 'canceled', bg: 'rgba(146,176,250,0.08)', fg: '#92b0fa' };
-  }
-  if (status === 'dispatched') {
-    return { label: 'running', bg: 'rgba(99,136,227,0.2)', fg: '#6388e3' };
-  }
-  return { label: status || 'running', bg: 'rgba(99,136,227,0.2)', fg: '#6388e3' };
+type Tone = 'waiting' | 'running' | 'question' | 'done' | 'error' | 'canceled';
+
+// Pure helper for the status pill (the stylesheet colours each tone).
+// waiting (cancel window), running (Claude acting), question (Claude waits for
+// the author), done/error/canceled (terminal). Any custom status Claude pushes
+// is shown verbatim with the 'running' tone.
+function statusTone(status: string, emitted: boolean): { label: string; tone: Tone } {
+  if (!emitted && status === 'pending') return { label: 'waiting', tone: 'waiting' };
+  if (status === 'done' || status === 'ok') return { label: 'done', tone: 'done' };
+  if (status === 'error') return { label: 'error', tone: 'error' };
+  if (status === 'canceled') return { label: 'canceled', tone: 'canceled' };
+  if (status === 'question') return { label: 'question', tone: 'question' };
+  if (status === 'dispatched') return { label: 'running', tone: 'running' };
+  return { label: status || 'running', tone: 'running' };
 }
 
 function buildSelector(el: Element): string {
@@ -256,6 +328,91 @@ function htmlExcerpt(el: Element): string {
   return html.length <= 1500 ? html : html.slice(0, 1500) + '…';
 }
 
+// What React's development build records on a fiber. Absent from a production build.
+interface DebugFiber {
+  type?: unknown;
+  return?: DebugFiber | null;
+  _debugOwner?: DebugFiber | null;
+  _debugSource?: { fileName?: string; lineNumber?: number } | null;
+}
+
+function componentName(type: unknown): string {
+  if (typeof type === 'function') {
+    const fn = type as { displayName?: string; name?: string };
+    return fn.displayName || fn.name || '';
+  }
+  if (type && typeof type === 'object') {
+    // memo() and forwardRef() wrap the function.
+    const wrapped = type as { displayName?: string; type?: unknown; render?: unknown };
+    return wrapped.displayName || componentName(wrapped.type ?? wrapped.render);
+  }
+  return '';
+}
+
+// The absolute path of the project, found by comparing where the dev server
+// serves this module with where the compiler says it was written. Empty when
+// the two do not line up (file names then stay absolute).
+let projectRootCache: string | null = null;
+function projectRoot(): string {
+  if (projectRootCache === null) {
+    projectRootCache = '';
+    try {
+      const here = (<i />) as unknown as { _source?: { fileName?: string } };
+      const file = here._source?.fileName ?? '';
+      const served = decodeURIComponent(new URL(import.meta.url).pathname);
+      if (file && file.endsWith(served)) projectRootCache = file.slice(0, file.length - served.length + 1);
+    } catch {
+      /* not under a dev server */
+    }
+  }
+  return projectRootCache;
+}
+
+// Dev server only: the component that rendered the element and the file and
+// line where its JSX is written, read from the fiber React attaches to the
+// DOM node. The nearest fiber with a recorded source wins, so plain DOM
+// injected by a component reports the JSX that holds it.
+function sourceOf(el: Element): Source | null {
+  if (!(import.meta.env && import.meta.env.DEV)) return null;
+  try {
+    let fiber: DebugFiber | null = null;
+    for (let node: Element | null = el; node && !fiber; node = node.parentElement) {
+      const key = Object.keys(node).find((k) => k.startsWith('__reactFiber$'));
+      if (key) fiber = (node as unknown as Record<string, DebugFiber>)[key] ?? null;
+    }
+    while (fiber && !fiber._debugSource?.fileName) fiber = fiber.return ?? null;
+    if (!fiber || !fiber._debugSource?.fileName) return null;
+    let owner = fiber._debugOwner ?? null;
+    while (owner && !componentName(owner.type)) owner = owner._debugOwner ?? owner.return ?? null;
+    const file = fiber._debugSource.fileName;
+    const root = projectRoot();
+    return {
+      component: owner ? componentName(owner.type) : '',
+      file: root && file.startsWith(root) ? file.slice(root.length) : file,
+      line: fiber._debugSource.lineNumber ?? null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function sourceLabel(source: Source): string {
+  return `${source.component ? source.component + ' · ' : ''}${source.file}${source.line ? ':' + source.line : ''}`;
+}
+
+// Theme, language and size of the page as the author sees it.
+function displayContext() {
+  const html = document.documentElement;
+  const dark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+  return {
+    theme: html.getAttribute('data-theme') || (dark ? 'dark' : 'light'),
+    lang: html.lang || '',
+    viewport: { w: window.innerWidth, h: window.innerHeight },
+    title: document.title,
+    path: window.location.pathname + window.location.search,
+  };
+}
+
 function firstChildElement(el: Element): Element | null {
   for (const child of Array.from(el.children)) {
     if (!(child instanceof Element)) continue;
@@ -277,6 +434,7 @@ function selectionFrom(el: Element): Selection {
     selector: buildSelector(el),
     excerpt: htmlExcerpt(el),
     rect: el.getBoundingClientRect(),
+    source: sourceOf(el),
   };
 }
 
@@ -298,25 +456,69 @@ function writeLocalStorage<T>(key: string, value: T): void {
   }
 }
 
-let html2canvasCache: Promise<Html2Canvas> | null = null;
-function loadHtml2Canvas(): Promise<Html2Canvas> {
-  if (!html2canvasCache) {
-    html2canvasCache = import(/* @vite-ignore */ HTML2CANVAS_CDN).then(
-      (mod) => (mod.default as Html2Canvas) || (mod as unknown as Html2Canvas),
-    );
+// A JPEG has no transparency: the capture is painted over the first opaque
+// background found behind the element.
+function opaqueBackground(el: Element): string {
+  for (let node: Element | null = el; node; node = node.parentElement) {
+    const color = window.getComputedStyle(node).backgroundColor;
+    if (color && color !== 'transparent' && !/,\s*0\)$/.test(color)) return color;
   }
-  return html2canvasCache;
+  return 'white';
 }
 
-async function captureElement(el: Element): Promise<string | null> {
+// A compressed JPEG data URL of the element, or null (capture failed, or the
+// image alone is over what one request may carry).
+async function captureElement(el: Element, load: () => Promise<CaptureFn>): Promise<string | null> {
   if (!(el instanceof HTMLElement)) return null;
   try {
-    const h2c = await loadHtml2Canvas();
-    const canvas = await h2c(el, { backgroundColor: null, scale: 1, useCORS: true });
-    return canvas.toDataURL('image/png');
+    const shoot = await load();
+    const rect = el.getBoundingClientRect();
+    const scale = Math.min(1, CAPTURE_MAX_SIDE / Math.max(rect.width, rect.height, 1));
+    const canvas = await shoot(el, { backgroundColor: opaqueBackground(el), scale, useCORS: true });
+    const image = canvas.toDataURL('image/jpeg', 0.7);
+    return image.length <= CAPTURE_BUDGET ? image : null;
   } catch (err) {
     console.warn('[probui] capture failed', err);
     return null;
+  }
+}
+
+function eventIdOf(response: Response): Promise<string> {
+  return response
+    .json()
+    .then((body: { eventId?: string }) => body.eventId ?? '')
+    .catch(() => '');
+}
+
+// Reads a server-sent event stream from a fetch body (EventSource cannot send
+// the Authorization header a shared bridge asks for). Resolves when it ends.
+async function readEventStream(
+  body: ReadableStream<Uint8Array>,
+  onEvent: (evt: HistoryEvent) => void,
+): Promise<void> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return;
+    buffer += decoder.decode(value, { stream: true });
+    const messages = buffer.split('\n\n');
+    buffer = messages.pop() ?? '';
+    for (const message of messages) {
+      const data = message
+        .split('\n')
+        .filter((line) => line.startsWith('data:'))
+        .map((line) => line.slice(5).trim())
+        .join('\n');
+      if (!data) continue; // a comment: connection notice or heartbeat
+      try {
+        const evt = JSON.parse(data) as HistoryEvent;
+        if (evt && typeof evt.eventId === 'string') onEvent(evt);
+      } catch {
+        /* not an event summary */
+      }
+    }
   }
 }
 
@@ -324,71 +526,99 @@ function Outline({ rect }: { rect: DOMRect }) {
   return (
     <div
       aria-hidden
-      style={{
-        position: 'fixed',
-        top: rect.top,
-        left: rect.left,
-        width: rect.width,
-        height: rect.height,
-        border: '2px solid #6388e3',
-        borderRadius: 4,
-        background: 'rgba(99,136,227,0.08)',
-        pointerEvents: 'none',
-        zIndex: 2147483646,
-        transition: 'all 80ms linear',
-      }}
+      className="probui-outline"
+      style={{ top: rect.top, left: rect.left, width: rect.width, height: rect.height }}
     />
   );
 }
 
-const navButtonStyle = {
-  padding: '4px 8px',
-  borderRadius: 4,
-  border: '1px solid rgba(146,176,250,0.3)',
-  background: 'rgba(3,13,32,0.6)',
-  color: '#92b0fa',
-  cursor: 'pointer',
-  fontSize: 12,
-  fontFamily: '"Kode Mono", monospace',
-  minWidth: 28,
-} as const;
+// Answer box under a question Claude asked about an event.
+function ReplyBox({ onReply }: { onReply: (reply: string) => Promise<boolean> }) {
+  const [reply, setReply] = useState('');
+  const [state, setState] = useState<'idle' | 'sending' | 'error'>('idle');
+  const submit = async () => {
+    if (!reply.trim() || state === 'sending') return;
+    setState('sending');
+    setState((await onReply(reply.trim())) ? 'idle' : 'error');
+  };
+  return (
+    <div className="probui-row">
+      <textarea
+        data-ui-probe
+        aria-label="Answer to Claude"
+        className="probui-field"
+        rows={2}
+        value={reply}
+        onChange={(e) => setReply(e.target.value)}
+        onKeyDown={(e) => {
+          if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') void submit();
+        }}
+        placeholder={state === 'error' ? 'The answer did not go through, try again' : 'Your answer'}
+      />
+      <button
+        type="button"
+        data-ui-probe
+        className="probui-btn probui-btn-primary"
+        disabled={!reply.trim() || state === 'sending'}
+        onClick={() => void submit()}
+      >
+        reply
+      </button>
+    </div>
+  );
+}
 
-export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiProbeProps = {}) {
+export function UiProbe({
+  mode = 'loopback',
+  endpointBase,
+  authorOverride,
+  csrfToken = cookieCsrfToken,
+  allowCapture = true,
+  loadCapture = cdnCapture,
+}: UiProbeProps = {}) {
   const [active, setActive] = useState(false);
   const [hover, setHover] = useState<Element | null>(null);
   const [selection, setSelection] = useState<Selection | null>(null);
   const [prompt, setPrompt] = useState('');
   const [state, setState] = useState<State>('idle');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [capture, setCapture] = useState(() => readLocalStorage<boolean>(KEY_CAPTURE, false));
+  const [captureOn, setCaptureOn] = useState(() => readLocalStorage<boolean>(KEY_CAPTURE, false));
+  const capture = allowCapture && captureOn;
   const [recent, setRecents] = useState<string[]>(() => readLocalStorage<string[]>(KEY_PROMPTS, []));
   const [flow, setFlow] = useState<Flow>(() => readLocalStorage<Flow>(KEY_FLOW, 'code'));
   const [todos, setTodos] = useState<TodoItem[]>(() => readLocalStorage<TodoItem[]>(KEY_TODOS, []));
   const [todoBlock, setTodoBlock] = useState(() => readLocalStorage<boolean>(KEY_TODO_BLOCK, false));
   const [todoState, setTodoState] = useState<State>('idle');
   const [todoMessage, setTodoMessage] = useState('');
+  const [sentBatch, setSentBatch] = useState<SentPrompt[] | null>(null);
   const [authorLocal, setAuthorLocal] = useState(() => readLocalStorage<string>(KEY_AUTHOR, ''));
   const author = authorOverride ?? authorLocal;
   const setAuthor = setAuthorLocal;
   const [bridgeUrl, setBridgeUrl] = useState(() => readLocalStorage<string>(KEY_BRIDGE_URL, ''));
   const [token, setToken] = useState(() => readLocalStorage<string>(KEY_TOKEN, ''));
-  const oauthBase = (endpointBase || '').replace(/\/+$/, '');
+  const base = (endpointBase || '').replace(/\/+$/, '');
 
   const doFetch = useCallback(
     (path: string, init: RequestInit = {}) =>
-      mode === 'oauth' ? oauthFetch(oauthBase, path, init) : bridgeFetch(bridgeUrl, token, path, init),
-    [mode, oauthBase, bridgeUrl, token],
+      mode === 'oauth'
+        ? oauthFetch(base, path, init, csrfToken)
+        : bridgeFetch(bridgeUrl || base, token, path, init),
+    [mode, base, bridgeUrl, token, csrfToken],
   );
   const [eventId, setEventId] = useState<string | null>(null);
   const [rectTick, setRectTick] = useState(0);
   // One side panel at a time: they all open at the same spot.
   const [panel, setPanel] = useState<Panel>(null);
   const [historyEvents, setHistoryEvents] = useState<HistoryEvent[]>([]);
+  const [historyNote, setHistoryNote] = useState('');
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  // A tap selects on pointerup; the click the browser sends after it must not
+  // reach the page (it would follow a link). Swallowed until this timestamp.
+  const swallowClickUntil = useRef(0);
 
   useEffect(() => {
-    writeLocalStorage(KEY_CAPTURE, capture);
-  }, [capture]);
+    writeLocalStorage(KEY_CAPTURE, captureOn);
+  }, [captureOn]);
 
   useEffect(() => {
     writeLocalStorage(KEY_AUTHOR, author);
@@ -406,8 +636,13 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
     writeLocalStorage(KEY_FLOW, flow);
   }, [flow]);
 
+  // Screenshots stay in memory: a full localStorage makes every later write
+  // fail silently, and the list would stop being saved.
   useEffect(() => {
-    writeLocalStorage(KEY_TODOS, todos);
+    writeLocalStorage(
+      KEY_TODOS,
+      todos.map(({ screenshot: _dropped, ...item }) => item),
+    );
   }, [todos]);
 
   useEffect(() => {
@@ -428,30 +663,66 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
         setHover(null);
       }
     };
+    const swallow = (e: MouseEvent) => {
+      if (Date.now() >= swallowClickUntil.current) return;
+      if (e.target instanceof Element && e.target.closest('[data-ui-probe]')) return;
+      e.preventDefault();
+      e.stopPropagation();
+    };
     window.addEventListener('keydown', kd);
-    return () => window.removeEventListener('keydown', kd);
+    window.addEventListener('click', swallow, true);
+    return () => {
+      window.removeEventListener('keydown', kd);
+      window.removeEventListener('click', swallow, true);
+    };
   }, []);
 
   useEffect(() => {
     if (!active || selection) return;
-    function onMove(e: MouseEvent) {
+    const pageElementAt = (e: MouseEvent): Element | null => {
       const target = document.elementFromPoint(e.clientX, e.clientY);
-      if (!target || target.closest('[data-ui-probe]')) return;
-      setHover(target);
+      return !target || target.closest('[data-ui-probe]') ? null : target;
+    };
+    let touchStart: { x: number; y: number } | null = null;
+    function onMove(e: PointerEvent) {
+      // A finger does not hover: its tap selects (onUp).
+      if (e.pointerType === 'touch') return;
+      const target = pageElementAt(e);
+      if (target) setHover(target);
+    }
+    function onDown(e: PointerEvent) {
+      touchStart = e.pointerType === 'touch' ? { x: e.clientX, y: e.clientY } : null;
+    }
+    // Touch: some phone browsers send no click for an element that has no
+    // handler of its own, so the tap is read from the pointer events. A
+    // scroll ends in pointercancel, never here.
+    function onUp(e: PointerEvent) {
+      if (e.pointerType !== 'touch' || !touchStart) return;
+      const moved = Math.hypot(e.clientX - touchStart.x, e.clientY - touchStart.y);
+      touchStart = null;
+      const target = moved > 10 ? null : pageElementAt(e);
+      if (!target) return;
+      swallowClickUntil.current = Date.now() + 700;
+      setSelection(selectionFrom(target));
+      setHover(null);
     }
     function onClick(e: MouseEvent) {
-      if (!active || selection) return;
-      const target = document.elementFromPoint(e.clientX, e.clientY);
-      if (!target || target.closest('[data-ui-probe]')) return;
+      if (Date.now() < swallowClickUntil.current) return;
+      const target = pageElementAt(e);
+      if (!target) return;
       e.preventDefault();
       e.stopPropagation();
       setSelection(selectionFrom(target));
       setHover(null);
     }
-    window.addEventListener('mousemove', onMove);
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerdown', onDown, true);
+    window.addEventListener('pointerup', onUp, true);
     window.addEventListener('click', onClick, true);
     return () => {
-      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerdown', onDown, true);
+      window.removeEventListener('pointerup', onUp, true);
       window.removeEventListener('click', onClick, true);
     };
   }, [active, selection]);
@@ -491,13 +762,22 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
   }, [selection]);
 
   const postPrompt = useCallback(
-    (fields: { prompt: string; selector: string; url: string; excerpt: string; screenshot?: string | null }) =>
+    (fields: {
+      prompt: string;
+      selector: string;
+      url: string;
+      excerpt: string;
+      screenshot?: string | null;
+      source?: Source | null;
+      items?: TodoItem[];
+    }) =>
       doFetch('/ui-prompt', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           author: author.trim(),
           viewport: { w: window.innerWidth, h: window.innerHeight },
+          context: displayContext(),
           screenshot: null,
           ...fields,
         }),
@@ -512,7 +792,7 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
     setEventId(null);
     let dataURL: string | null = null;
     if (capture) {
-      dataURL = await captureElement(selection.element);
+      dataURL = await captureElement(selection.element, loadCapture);
     }
     try {
       const response = await postPrompt({
@@ -520,6 +800,7 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
         selector: selection.selector,
         url: window.location.href,
         excerpt: selection.excerpt,
+        source: selection.source,
         screenshot: dataURL,
       });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -539,44 +820,58 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
       setState('error');
       setErrorMsg(String(e));
     }
-  }, [selection, prompt, capture, recent, postPrompt]);
+  }, [selection, prompt, capture, loadCapture, recent, postPrompt]);
 
-  // Todo mode: the note joins the list and the probe stays on for the next element.
-  const addTodo = useCallback(() => {
+  // Todo mode: the note joins the list and the probe stays on for the next
+  // element. The screenshot is taken now, while the element is still there.
+  const addTodo = useCallback(async () => {
     if (!selection || !prompt.trim()) return;
     const item: TodoItem = {
       note: prompt.trim(),
       selector: selection.selector,
       excerpt: selection.excerpt,
       url: window.location.href,
+      source: selection.source,
     };
+    let missed = false;
+    if (capture) {
+      setState('sending');
+      item.screenshot = await captureElement(selection.element, loadCapture);
+      missed = !item.screenshot;
+      setState('idle');
+    }
     setTodos((list) => [...list, item]);
     setSelection(null);
     setPrompt('');
-    setTodoState('idle');
-    setTodoMessage('');
-  }, [selection, prompt]);
+    setTodoState(missed ? 'error' : 'idle');
+    setTodoMessage(missed ? 'last item added without its screenshot (capture failed or too large)' : '');
+  }, [selection, prompt, capture, loadCapture]);
 
   const sendTodos = useCallback(async () => {
     if (todos.length === 0) return;
     setTodoState('sending');
     setTodoMessage('');
+    setSentBatch(null);
+    const batch: SentPrompt[] = [];
     let sent = 0;
+    let remark = '';
     try {
       if (todoBlock) {
         const pageUrl = window.location.href;
-        const text = todoBlockPrompt(todos, pageUrl);
-        if (text === null) {
-          throw new Error(`too long for one block (over ${PROMPT_LIMIT} characters): send item by item`);
-        }
+        const list = todos.slice(0, MAX_BLOCK_ITEMS);
+        const fitted = fitScreenshots(list);
         const response = await postPrompt({
-          prompt: text,
-          selector: todos.length === 1 && todos[0] ? todos[0].selector : `to-do list (${todos.length} items)`,
+          prompt: todoBlockPrompt(list, pageUrl),
+          selector: list.length === 1 && list[0] ? list[0].selector : `to-do list (${list.length} items)`,
           url: pageUrl,
           excerpt: '',
+          items: fitted.items,
         });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        sent = todos.length;
+        batch.push({ eventId: await eventIdOf(response), items: list });
+        sent = list.length;
+        if (fitted.bare.length > 0) remark += `; over the size budget, sent without screenshot: ${fitted.bare.join(', ')}`;
+        if (todos.length > sent) remark += `; a block holds ${MAX_BLOCK_ITEMS} items, the rest stays in the list`;
       } else {
         for (const item of todos) {
           const response = await postPrompt({
@@ -584,13 +879,16 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
             selector: item.selector,
             url: item.url,
             excerpt: item.excerpt,
+            source: item.source,
+            screenshot: item.screenshot ?? null,
           });
           if (!response.ok) throw new Error(`HTTP ${response.status} at item ${sent + 1}`);
+          batch.push({ eventId: await eventIdOf(response), items: [item] });
           sent += 1;
         }
       }
       setTodoState('sent');
-      setTodoMessage(todoBlock ? 'sent as one prompt' : `sent ${sent} prompt${sent > 1 ? 's' : ''}`);
+      setTodoMessage((todoBlock ? `sent ${sent} item${sent > 1 ? 's' : ''} as one prompt` : `sent ${sent} prompt${sent > 1 ? 's' : ''}`) + remark);
       // Their progress is followed in the history.
       setPanel('history');
     } catch (e: unknown) {
@@ -599,8 +897,43 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
     } finally {
       // What already went out leaves the list, so a retry never sends it twice.
       setTodos((list) => list.slice(sent));
+      if (batch.length > 0) setSentBatch(batch);
     }
   }, [todos, todoBlock, postPrompt]);
+
+  // The cancel offer of a list send lasts as long as the bridge holds the prompts back.
+  useEffect(() => {
+    if (!sentBatch) return;
+    const t = window.setTimeout(() => setSentBatch(null), SENT_GRACE_MS);
+    return () => window.clearTimeout(t);
+  }, [sentBatch]);
+
+  // Cancels every prompt of the last list send. Only the items the bridge
+  // confirms it never dispatched go back to the list.
+  const cancelBatch = useCallback(async () => {
+    if (!sentBatch) return;
+    setSentBatch(null);
+    const outcomes = await Promise.all(
+      sentBatch.map(async (sentPrompt) => {
+        try {
+          const response = await doFetch(`/ui-prompt/${sentPrompt.eventId}/cancel`, { method: 'POST' });
+          const body = (await response.json()) as { inGrace?: boolean };
+          return response.ok && body.inGrace === true;
+        } catch {
+          return false; // unreachable, or a bridge that does not say: assume dispatched
+        }
+      }),
+    );
+    const back = sentBatch.filter((_, i) => outcomes[i]).flatMap((sentPrompt) => sentPrompt.items);
+    const late = outcomes.filter((inGrace) => !inGrace).length;
+    setTodos((list) => [...back, ...list]);
+    setTodoState(late > 0 ? 'error' : 'idle');
+    setTodoMessage(
+      `canceled: ${back.length} item${back.length > 1 ? 's' : ''} back in the list` +
+        (late > 0 ? `; ${late} prompt${late > 1 ? 's' : ''} had already reached Claude and stay out` : ''),
+    );
+    setPanel('todo');
+  }, [sentBatch, doFetch]);
 
   const resetAll = useCallback(() => {
     setSelection(null);
@@ -637,11 +970,14 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
     setErrorMsg(null);
   }, []);
 
-  // Poll the bridge when the history panel is open. 2 s cadence is enough
-  // for Claude's status pushes to feel live without flooding the loopback.
+  // While the history panel is open, follow the bridge's event stream: each
+  // change Claude pushes shows at once. If the stream cannot be opened or
+  // breaks, fall back to polling the list every 2 s.
   useEffect(() => {
     if (panel !== 'history') return;
     let alive = true;
+    let poll = 0;
+    const abort = new AbortController();
     const load = async () => {
       try {
         const resp = await doFetch('/ui-prompts');
@@ -652,247 +988,177 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
         /* bridge down : keep previous snapshot */
       }
     };
+    const merge = (evt: HistoryEvent) => {
+      if (!alive) return;
+      setHistoryEvents((list) =>
+        list.some((e) => e.eventId === evt.eventId)
+          ? list.map((e) => (e.eventId === evt.eventId ? evt : e))
+          : [evt, ...list],
+      );
+    };
+    const follow = async () => {
+      try {
+        const resp = await doFetch('/ui-prompts/events', { signal: abort.signal });
+        const type = resp.headers.get('content-type') ?? '';
+        if (!resp.ok || !resp.body || !type.includes('text/event-stream')) throw new Error('no stream');
+        // What changed between the first load and the opening of the stream.
+        void load();
+        await readEventStream(resp.body, merge);
+      } catch {
+        /* no stream: polling below */
+      }
+      if (alive) poll = window.setInterval(load, HISTORY_POLL_MS);
+    };
     void load();
-    const t = window.setInterval(load, HISTORY_POLL_MS);
+    void follow();
     return () => {
       alive = false;
-      window.clearInterval(t);
+      abort.abort();
+      window.clearInterval(poll);
     };
   }, [panel, doFetch]);
 
-  const button = useMemo(
-    () => (
-      <button
-        type="button"
-        data-ui-probe
-        onClick={() => setActive((v) => !v)}
-        title="Alt+U: toggle UI probe"
-        style={{
-          position: 'fixed',
-          bottom: 16,
-          right: 16,
-          zIndex: 2147483646,
-          padding: '8px 14px',
-          borderRadius: 999,
-          border: `1px solid ${active ? '#6388e3' : 'rgba(255,255,255,0.3)'}`,
-          background: active ? '#6388e3' : 'rgba(10,30,65,0.8)',
-          color: active ? '#030d20' : '#edf2ff',
-          fontFamily: '"Kode Mono", monospace',
-          fontSize: 12,
-          letterSpacing: '0.04em',
-          textTransform: 'uppercase',
-          cursor: 'pointer',
-          backdropFilter: 'blur(8px)',
-          boxShadow: '0 4px 16px rgba(0,0,0,0.3)',
-        }}
-      >
-        {active ? '⏻ probe on' : '◉ probe UI'}
-      </button>
-    ),
-    [active],
+  const sendReply = useCallback(
+    async (id: string, reply: string) => {
+      try {
+        const response = await doFetch(`/ui-prompt/${id}/reply`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ reply }),
+        });
+        return response.ok;
+      } catch {
+        return false;
+      }
+    },
+    [doFetch],
   );
 
-  const historyButton = useMemo(
-    () => (
-      <button
-        type="button"
-        data-ui-probe
-        onClick={() => setPanel((cur) => (cur === 'history' ? null : 'history'))}
-        title="Toggle the history panel"
-        style={{
-          position: 'fixed',
-          bottom: 16,
-          right: 150,
-          zIndex: 2147483646,
-          padding: '8px 12px',
-          borderRadius: 999,
-          border: `1px solid ${panel === 'history' ? '#6388e3' : 'rgba(255,255,255,0.3)'}`,
-          background: panel === 'history' ? '#6388e3' : 'rgba(10,30,65,0.8)',
-          color: panel === 'history' ? '#030d20' : '#edf2ff',
-          fontFamily: '"Kode Mono", monospace',
-          fontSize: 12,
-          letterSpacing: '0.04em',
-          textTransform: 'uppercase',
-          cursor: 'pointer',
-          backdropFilter: 'blur(8px)',
-          boxShadow: '0 4px 16px rgba(0,0,0,0.3)',
-        }}
-      >
-        ≡ history
-      </button>
-    ),
-    [panel],
+  // A revert is a new prompt: Claude undoes the commit, and its own event
+  // shows in the history like any other.
+  const revert = useCallback(
+    async (evt: HistoryEvent) => {
+      const commit = evt.commit ?? '';
+      if (!COMMIT.test(commit)) return;
+      if (!window.confirm(`Ask Claude to revert commit ${commit}?`)) return;
+      try {
+        const response = await postPrompt({
+          prompt: `Revert commit ${commit} (probe event ${evt.eventId}): undo that change and nothing else.`,
+          selector: evt.selector,
+          url: evt.url,
+          excerpt: '',
+        });
+        setHistoryNote(response.ok ? '' : `revert not sent: HTTP ${response.status}`);
+      } catch (e: unknown) {
+        setHistoryNote(`revert not sent: ${String(e)}`);
+      }
+    },
+    [postPrompt],
   );
 
-  const settingsButton = useMemo(
-    () => mode === 'oauth' ? null : (
-      <button
-        type="button"
-        data-ui-probe
-        onClick={() => setPanel((cur) => (cur === 'settings' ? null : 'settings'))}
-        title="Bridge URL and token"
-        style={{
-          position: 'fixed',
-          bottom: 16,
-          right: 260,
-          zIndex: 2147483646,
-          padding: '8px 12px',
-          borderRadius: 999,
-          border: `1px solid ${panel === 'settings' ? '#6388e3' : 'rgba(255,255,255,0.3)'}`,
-          background: panel === 'settings' ? '#6388e3' : 'rgba(10,30,65,0.8)',
-          color: panel === 'settings' ? '#030d20' : '#edf2ff',
-          fontFamily: '"Kode Mono", monospace',
-          fontSize: 12,
-          letterSpacing: '0.04em',
-          textTransform: 'uppercase',
-          cursor: 'pointer',
-          backdropFilter: 'blur(8px)',
-          boxShadow: '0 4px 16px rgba(0,0,0,0.3)',
-        }}
-      >
-        ⚙ bridge
+  const batchBanner = sentBatch && (
+    <div className="probui-banner probui-row probui-between" role="status">
+      <span className="probui-grow">List sent. Cancel takes back what Claude has not received yet.</span>
+      <button type="button" data-ui-probe className="probui-btn probui-btn-danger" onClick={() => void cancelBatch()}>
+        cancel all
       </button>
-    ),
-    [panel, mode],
-  );
-
-  const todoButton = useMemo(
-    () => (
-      <button
-        type="button"
-        data-ui-probe
-        onClick={() => setPanel((cur) => (cur === 'todo' ? null : 'todo'))}
-        title="Probe mode and to-do list"
-        style={{
-          position: 'fixed',
-          bottom: 16,
-          right: mode === 'oauth' ? 260 : 370,
-          zIndex: 2147483646,
-          padding: '8px 12px',
-          borderRadius: 999,
-          border: `1px solid ${panel === 'todo' ? '#6388e3' : 'rgba(255,255,255,0.3)'}`,
-          background: panel === 'todo' ? '#6388e3' : 'rgba(10,30,65,0.8)',
-          color: panel === 'todo' ? '#030d20' : '#edf2ff',
-          fontFamily: '"Kode Mono", monospace',
-          fontSize: 12,
-          letterSpacing: '0.04em',
-          textTransform: 'uppercase',
-          cursor: 'pointer',
-          backdropFilter: 'blur(8px)',
-          boxShadow: '0 4px 16px rgba(0,0,0,0.3)',
-        }}
-      >
-        {flow === 'todo' ? `☑ todo · ${todos.length}` : '◇ code'}
-      </button>
-    ),
-    [panel, mode, flow, todos.length],
+    </div>
   );
 
   return (
-    <div data-ui-probe>
-      {button}
-      {historyButton}
-      {settingsButton}
-      {todoButton}
-      {panel === 'todo' && (
-        <aside
+    <div data-ui-probe className="probui">
+      <div className="probui-dock">
+        <button
+          type="button"
           data-ui-probe
-          role="dialog"
-          aria-label="UI probe to-do list"
-          style={{
-            position: 'fixed',
-            bottom: 72,
-            right: 16,
-            zIndex: 2147483646,
-            width: 420,
-            maxWidth: 'calc(100vw - 32px)',
-            maxHeight: 'calc(100vh - 128px)',
-            overflow: 'auto',
-            padding: 14,
-            borderRadius: 8,
-            border: '1px solid #6388e3',
-            background: 'rgba(3,13,32,0.95)',
-            color: '#edf2ff',
-            fontFamily: 'Lato, system-ui, sans-serif',
-            fontSize: 13,
-            backdropFilter: 'blur(12px)',
-            boxShadow: '0 8px 32px rgba(0,0,0,0.5)',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 10,
-          }}
+          className="probui-dock-btn"
+          aria-pressed={active}
+          onClick={() => setActive((v) => !v)}
+          title="Alt+U: toggle UI probe"
         >
-          <header style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+          {active ? '⏻ probe on' : '◉ probe UI'}
+        </button>
+        <button
+          type="button"
+          data-ui-probe
+          className="probui-dock-btn"
+          aria-pressed={panel === 'history'}
+          onClick={() => setPanel((cur) => togglePanel(cur, 'history'))}
+          title="Toggle the history panel"
+        >
+          ≡ history
+        </button>
+        {mode !== 'oauth' && (
+          <button
+            type="button"
+            data-ui-probe
+            className="probui-dock-btn"
+            aria-pressed={panel === 'settings'}
+            onClick={() => setPanel((cur) => togglePanel(cur, 'settings'))}
+            title="Bridge URL and token"
+          >
+            ⚙ bridge
+          </button>
+        )}
+        <button
+          type="button"
+          data-ui-probe
+          className="probui-dock-btn"
+          aria-pressed={panel === 'todo'}
+          onClick={() => setPanel((cur) => togglePanel(cur, 'todo'))}
+          title="Probe mode and to-do list"
+        >
+          {flow === 'todo' ? `☑ todo · ${todos.length}` : '◇ code'}
+        </button>
+      </div>
+      {panel === 'todo' && (
+        <aside data-ui-probe role="dialog" aria-label="UI probe to-do list" className="probui-panel">
+          <header className="probui-row probui-between">
             <FlowSwitch flow={flow} onChange={setFlow} />
-            <button
-              type="button"
-              data-ui-probe
-              onClick={() => setPanel(null)}
-              style={{
-                padding: '2px 8px',
-                borderRadius: 4,
-                border: '1px solid rgba(255,255,255,0.2)',
-                background: 'transparent',
-                color: '#edf2ff',
-                cursor: 'pointer',
-                fontSize: 11,
-              }}
-            >
+            <button type="button" data-ui-probe className="probui-btn probui-btn-small" onClick={() => setPanel(null)}>
               close
             </button>
           </header>
-          <p style={{ fontSize: 12, color: '#92b0fa', margin: 0 }}>
+          {batchBanner}
+          <p className="probui-note">
             {flow === 'code'
               ? 'Code: each prompt goes to Claude as soon as you send it.'
               : 'Todo: click an element, write a note, add it to the list; send the list when ready.'}
           </p>
           {todos.length === 0 ? (
-            <p style={{ fontSize: 12, color: '#92b0fa', margin: 0, fontStyle: 'italic' }}>The list is empty.</p>
+            <p className="probui-note probui-note-soft">The list is empty.</p>
           ) : (
-            <ol style={{ margin: 0, paddingLeft: 20, display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <ol className="probui-list">
               {todos.map((item, i) => (
                 <li key={i}>
-                  <div style={{ display: 'flex', alignItems: 'flex-start', gap: 6 }}>
-                    <span style={{ flex: 1, whiteSpace: 'pre-wrap', wordBreak: 'break-word', lineHeight: 1.4 }}>
-                      {item.note}
-                    </span>
+                  <div className="probui-row">
+                    <span className="probui-grow probui-text">{item.note}</span>
                     <button
                       type="button"
                       data-ui-probe
+                      className="probui-nav"
                       onClick={() => setTodos((list) => list.filter((_, j) => j !== i))}
                       disabled={todoState === 'sending'}
                       aria-label={`Remove item ${i + 1}`}
                       title="Remove"
-                      style={{ ...navButtonStyle, minWidth: 0, padding: '0 6px' }}
                     >
                       ✕
                     </button>
                   </div>
-                  <div
-                    style={{
-                      fontFamily: '"Kode Mono", monospace',
-                      fontSize: 11,
-                      color: '#92b0fa',
-                      wordBreak: 'break-all',
-                    }}
-                  >
-                    {item.selector}
-                  </div>
+                  <div className="probui-mono">{item.selector}</div>
+                  {item.screenshot && (
+                    <img className="probui-thumb" src={item.screenshot} alt={`Screenshot of item ${i + 1}`} />
+                  )}
                 </li>
               ))}
             </ol>
           )}
-          <label
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 6,
-              fontSize: 11,
-              color: '#92b0fa',
-              cursor: 'pointer',
-              userSelect: 'none',
-            }}
-          >
+          {allowCapture && (
+            <p className="probui-note probui-note-soft">
+              Screenshots are kept in memory only: after a page reload the list is still here, without them.
+            </p>
+          )}
+          <label className="probui-check">
             <input
               type="checkbox"
               data-ui-probe
@@ -901,50 +1167,25 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
             />
             Send the whole list as one block (a single prompt)
           </label>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-            <span
-              style={{
-                fontSize: 11,
-                flex: 1,
-                wordBreak: 'break-word',
-                color: todoState === 'error' ? '#ff4e41' : todoState === 'sent' ? '#78d978' : '#92b0fa',
-              }}
-            >
+          <div className="probui-row probui-between">
+            <span className="probui-status probui-grow" data-state={todoState}>
               {todoState === 'sending' ? 'sending…' : todoMessage}
             </span>
             <button
               type="button"
               data-ui-probe
+              className="probui-btn"
               onClick={() => setTodos([])}
               disabled={todos.length === 0 || todoState === 'sending'}
-              style={{
-                padding: '6px 10px',
-                borderRadius: 4,
-                border: '1px solid rgba(255,255,255,0.2)',
-                background: 'transparent',
-                color: '#edf2ff',
-                cursor: todos.length > 0 ? 'pointer' : 'not-allowed',
-                fontSize: 12,
-              }}
             >
               clear
             </button>
             <button
               type="button"
               data-ui-probe
+              className="probui-btn probui-btn-primary"
               onClick={() => void sendTodos()}
               disabled={todos.length === 0 || todoState === 'sending'}
-              style={{
-                padding: '6px 12px',
-                borderRadius: 4,
-                border: 'none',
-                background: '#6388e3',
-                color: '#030d20',
-                cursor: todos.length > 0 && todoState !== 'sending' ? 'pointer' : 'not-allowed',
-                fontWeight: 600,
-                fontSize: 12,
-                opacity: todos.length === 0 || todoState === 'sending' ? 0.6 : 1,
-              }}
             >
               send list
             </button>
@@ -952,299 +1193,125 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
         </aside>
       )}
       {panel === 'settings' && (
-        <aside
-          data-ui-probe
-          role="dialog"
-          aria-label="UI probe bridge settings"
-          style={{
-            position: 'fixed',
-            bottom: 72,
-            right: 16,
-            zIndex: 2147483647,
-            width: 420,
-            maxWidth: 'calc(100vw - 32px)',
-            padding: 16,
-            borderRadius: 8,
-            border: '1px solid #6388e3',
-            background: 'rgba(3,13,32,0.95)',
-            color: '#edf2ff',
-            fontFamily: 'Lato, system-ui, sans-serif',
-            fontSize: 13,
-            backdropFilter: 'blur(12px)',
-            boxShadow: '0 8px 32px rgba(0,0,0,0.5)',
-          }}
-        >
-          <header
-            style={{
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'baseline',
-              marginBottom: 12,
-            }}
-          >
-            <span
-              style={{
-                fontFamily: '"Kode Mono", monospace',
-                fontSize: 11,
-                color: '#92b0fa',
-                letterSpacing: '0.08em',
-                textTransform: 'uppercase',
-              }}
-            >
-              Bridge connection
-            </span>
-            <button
-              type="button"
-              data-ui-probe
-              onClick={() => setPanel(null)}
-              style={{
-                padding: '2px 8px',
-                borderRadius: 4,
-                border: '1px solid rgba(255,255,255,0.2)',
-                background: 'transparent',
-                color: '#edf2ff',
-                cursor: 'pointer',
-                fontSize: 11,
-              }}
-            >
+        <aside data-ui-probe role="dialog" aria-label="UI probe bridge settings" className="probui-panel">
+          <header className="probui-row probui-between">
+            <span className="probui-title">Bridge connection</span>
+            <button type="button" data-ui-probe className="probui-btn probui-btn-small" onClick={() => setPanel(null)}>
               close
             </button>
           </header>
-          <label
-            style={{
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 4,
-              marginBottom: 10,
-              fontSize: 11,
-              color: '#92b0fa',
-              fontFamily: '"Kode Mono", monospace',
-            }}
-          >
+          <label className="probui-label">
             <span>bridge URL (overrides VITE_UI_BRIDGE_URL)</span>
             <input
               type="text"
               data-ui-probe
+              className="probui-field"
               value={bridgeUrl}
               onChange={(e) => setBridgeUrl(e.target.value)}
-              placeholder={URL_BRIDGE_DEFAULT}
-              style={{
-                padding: '5px 8px',
-                borderRadius: 4,
-                border: '1px solid rgba(146,176,250,0.3)',
-                background: 'rgba(3,13,32,0.8)',
-                color: '#edf2ff',
-                fontFamily: 'inherit',
-                fontSize: 12,
-              }}
+              placeholder={base || URL_BRIDGE_DEFAULT}
             />
           </label>
-          <label
-            style={{
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 4,
-              marginBottom: 10,
-              fontSize: 11,
-              color: '#92b0fa',
-              fontFamily: '"Kode Mono", monospace',
-            }}
-          >
+          <label className="probui-label">
             <span>token (sent as Authorization: Bearer ...)</span>
             <input
               type="password"
               data-ui-probe
+              className="probui-field"
               value={token}
               onChange={(e) => setToken(e.target.value)}
               placeholder="leave empty if the bridge has no auth"
               autoComplete="off"
-              style={{
-                padding: '5px 8px',
-                borderRadius: 4,
-                border: '1px solid rgba(146,176,250,0.3)',
-                background: 'rgba(3,13,32,0.8)',
-                color: '#edf2ff',
-                fontFamily: 'inherit',
-                fontSize: 12,
-              }}
             />
           </label>
-          <p style={{ fontSize: 11, color: '#92b0fa', margin: 0, fontStyle: 'italic' }}>
+          <p className="probui-note probui-note-soft">
             Values are persisted in localStorage per browser. Leave the URL
             empty to fall back to the compile-time default.
           </p>
         </aside>
       )}
       {panel === 'history' && (
-        <aside
-          data-ui-probe
-          role="dialog"
-          aria-label="UI probe history"
-          style={{
-            position: 'fixed',
-            bottom: 72,
-            right: 16,
-            zIndex: 2147483646,
-            width: 420,
-            maxWidth: 'calc(100vw - 32px)',
-            maxHeight: 'calc(100vh - 128px)',
-            overflow: 'auto',
-            padding: 14,
-            borderRadius: 8,
-            border: '1px solid #6388e3',
-            background: 'rgba(3,13,32,0.95)',
-            color: '#edf2ff',
-            fontFamily: 'Lato, system-ui, sans-serif',
-            fontSize: 13,
-            backdropFilter: 'blur(12px)',
-            boxShadow: '0 8px 32px rgba(0,0,0,0.5)',
-          }}
-        >
-          <header
-            style={{
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'baseline',
-              marginBottom: 10,
-            }}
-          >
-            <span
-              style={{
-                fontFamily: '"Kode Mono", monospace',
-                fontSize: 11,
-                color: '#92b0fa',
-                letterSpacing: '0.08em',
-                textTransform: 'uppercase',
-              }}
-            >
-              History · {historyEvents.length}
-            </span>
-            <button
-              type="button"
-              data-ui-probe
-              onClick={() => setPanel(null)}
-              style={{
-                padding: '2px 8px',
-                borderRadius: 4,
-                border: '1px solid rgba(255,255,255,0.2)',
-                background: 'transparent',
-                color: '#edf2ff',
-                cursor: 'pointer',
-                fontSize: 11,
-              }}
-            >
+        <aside data-ui-probe role="dialog" aria-label="UI probe history" className="probui-panel">
+          <header className="probui-row probui-between">
+            <span className="probui-title">History · {historyEvents.length}</span>
+            <button type="button" data-ui-probe className="probui-btn probui-btn-small" onClick={() => setPanel(null)}>
               close
             </button>
           </header>
-          {historyEvents.length === 0 ? (
-            <p style={{ fontSize: 12, color: '#92b0fa', margin: 0 }}>
-              No events yet — send one from the UI probe.
+          {batchBanner}
+          {historyNote && (
+            <p className="probui-status" data-state="error">
+              {historyNote}
             </p>
+          )}
+          {historyEvents.length === 0 ? (
+            <p className="probui-note">No events yet — send one from the UI probe.</p>
           ) : (
-            <ul style={{ listStyle: 'none', padding: 0, margin: 0, display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <ul className="probui-list probui-list-plain">
               {historyEvents.map((evt) => {
                 const tone = statusTone(evt.status, evt.emitted);
-                const blockNotes = todoBlockNotes(evt.prompt);
+                const notes = evt.items?.map((item) => item.note) ?? todoBlockNotes(evt.prompt);
+                const commit = evt.commit ?? '';
                 return (
-                  <li
-                    key={evt.eventId}
-                    style={{
-                      padding: 10,
-                      borderRadius: 4,
-                      border: '1px solid rgba(146,176,250,0.2)',
-                      background: 'rgba(3,13,32,0.6)',
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: 6,
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                      <span
-                        style={{
-                          padding: '2px 8px',
-                          borderRadius: 999,
-                          background: tone.bg,
-                          color: tone.fg,
-                          fontFamily: '"Kode Mono", monospace',
-                          fontSize: 10,
-                          letterSpacing: '0.06em',
-                          textTransform: 'uppercase',
-                        }}
-                      >
-                        {tone.label}
-                      </span>
-                      <time
-                        dateTime={evt.t}
-                        style={{ fontSize: 11, color: '#92b0fa', fontFamily: '"Kode Mono", monospace' }}
-                      >
+                  <li key={evt.eventId} className="probui-event" data-tone={tone.tone}>
+                    <div className="probui-row probui-row-wrap">
+                      <span className="probui-pill">{tone.label}</span>
+                      <time dateTime={evt.t} className="probui-mono">
                         {new Date(evt.t).toLocaleTimeString()}
                       </time>
                       <span
-                        style={{
-                          fontSize: 11,
-                          color: evt.author ? '#edf2ff' : '#92b0fa',
-                          fontFamily: '"Kode Mono", monospace',
-                          fontStyle: evt.author ? 'normal' : 'italic',
-                        }}
+                        className={`probui-mono ${evt.author ? 'probui-ink' : 'probui-note-soft'}`}
                         title={evt.author ? 'author' : 'no author set'}
                       >
                         {evt.author || 'anonymous'}
                       </span>
-                      {evt.hasScreenshot && (
-                        <span style={{ fontSize: 10, color: '#92b0fa' }} title="screenshot attached">
+                      {(evt.hasScreenshot || evt.items?.some((item) => item.hasScreenshot)) && (
+                        <span className="probui-mono" title="screenshot attached">
                           📷
                         </span>
                       )}
                     </div>
-                    {blockNotes ? (
-                      <ol style={{ margin: 0, paddingLeft: 20, fontSize: 13, lineHeight: 1.4 }}>
-                        {blockNotes.map((note, i) => (
-                          <li key={i} style={{ wordBreak: 'break-word' }}>
+                    {notes ? (
+                      <ol className="probui-list">
+                        {notes.map((note, i) => (
+                          <li key={i} className="probui-text">
                             {note.length > 120 ? note.slice(0, 119) + '…' : note}
                           </li>
                         ))}
                       </ol>
                     ) : (
-                      <div
-                        style={{
-                          fontSize: 13,
-                          lineHeight: 1.4,
-                          whiteSpace: 'pre-wrap',
-                          wordBreak: 'break-word',
-                        }}
-                      >
+                      <div className="probui-text">
                         {evt.prompt.length > 180 ? evt.prompt.slice(0, 179) + '…' : evt.prompt}
                       </div>
                     )}
-                    {evt.selector && (
-                      <div
-                        style={{
-                          fontFamily: '"Kode Mono", monospace',
-                          fontSize: 11,
-                          color: '#92b0fa',
-                          wordBreak: 'break-all',
-                        }}
-                      >
-                        {evt.selector}
+                    {evt.selector && <div className="probui-mono">{evt.selector}</div>}
+                    {evt.source && <div className="probui-mono">{sourceLabel(evt.source)}</div>}
+                    {evt.filePath && <div className="probui-mono probui-tone">{evt.filePath}</div>}
+                    {(evt.replies ?? []).map((past, i) => (
+                      <div key={i} className="probui-note">
+                        <div className="probui-note-soft">Claude asked: {past.question}</div>
+                        <div className="probui-ink">You answered: {past.reply}</div>
                       </div>
-                    )}
-                    {evt.filePath && (
-                      <div
-                        style={{
-                          fontFamily: '"Kode Mono", monospace',
-                          fontSize: 11,
-                          color: tone.fg,
-                          wordBreak: 'break-all',
-                        }}
-                      >
-                        {evt.filePath}
-                      </div>
-                    )}
+                    ))}
                     {evt.message && (
-                      <div
-                        style={{ fontSize: 12, color: '#92b0fa', fontStyle: 'italic', wordBreak: 'break-word' }}
-                      >
+                      <div className={evt.status === 'question' ? 'probui-text probui-tone' : 'probui-note probui-note-soft'}>
                         {evt.message}
+                      </div>
+                    )}
+                    {evt.status === 'question' && (
+                      <ReplyBox onReply={(reply) => sendReply(evt.eventId, reply)} />
+                    )}
+                    {tone.tone === 'done' && COMMIT.test(commit) && (
+                      <div className="probui-row">
+                        <span className="probui-mono probui-grow">commit {commit.slice(0, 10)}</span>
+                        <button
+                          type="button"
+                          data-ui-probe
+                          className="probui-btn probui-btn-small"
+                          onClick={() => void revert(evt)}
+                          title="Send Claude a prompt asking to revert this commit"
+                        >
+                          revert
+                        </button>
                       </div>
                     )}
                   </li>
@@ -1258,41 +1325,15 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
       {selection && currentRect && (
         <>
           <Outline rect={currentRect} />
-          <div
-            data-ui-probe
-            style={{
-              position: 'fixed',
-              bottom: 72,
-              right: 16,
-              zIndex: 2147483647,
-              width: 440,
-              maxWidth: 'calc(100vw - 32px)',
-              padding: 16,
-              borderRadius: 8,
-              border: '1px solid #6388e3',
-              background: 'rgba(3,13,32,0.95)',
-              color: '#edf2ff',
-              fontFamily: 'Lato, system-ui, sans-serif',
-              fontSize: 13,
-              backdropFilter: 'blur(12px)',
-              boxShadow: '0 8px 32px rgba(0,0,0,0.5)',
-            }}
-          >
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: 8,
-                marginBottom: 8,
-              }}
-            >
+          <div data-ui-probe role="dialog" aria-label="UI probe prompt" className="probui-panel probui-popup">
+            <div className="probui-row">
               <button
                 type="button"
                 data-ui-probe
+                className="probui-nav"
                 onClick={goToParent}
                 disabled={!navigableParent(selection.element)}
                 title="Go to parent"
-                style={navButtonStyle}
                 aria-label="Parent"
               >
                 ↑
@@ -1300,72 +1341,37 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
               <button
                 type="button"
                 data-ui-probe
+                className="probui-nav"
                 onClick={goToChild}
                 disabled={!firstChildElement(selection.element)}
                 title="Go to first child"
-                style={navButtonStyle}
                 aria-label="Child"
               >
                 ↓
               </button>
-              <div
-                style={{
-                  flex: 1,
-                  fontFamily: '"Kode Mono", monospace',
-                  fontSize: 11,
-                  color: '#92b0fa',
-                  wordBreak: 'break-all',
-                }}
-              >
+              <div className="probui-mono probui-grow">
                 {selection.selector}
+                {selection.source && <div data-probui-source>{sourceLabel(selection.source)}</div>}
               </div>
             </div>
 
-            <div style={{ marginBottom: 8 }}>
-              <FlowSwitch flow={flow} onChange={setFlow} />
-            </div>
+            <FlowSwitch flow={flow} onChange={setFlow} />
 
             {authorOverride ? (
-              <div
-                style={{
-                  marginBottom: 8,
-                  fontSize: 11,
-                  color: '#92b0fa',
-                  fontFamily: '"Kode Mono", monospace',
-                }}
-              >
-                author: <span style={{ color: '#edf2ff' }}>{authorOverride}</span>
+              <div className="probui-mono">
+                author: <span className="probui-ink">{authorOverride}</span>
               </div>
             ) : (
-              <label
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 6,
-                  marginBottom: 8,
-                  fontSize: 11,
-                  color: '#92b0fa',
-                  fontFamily: '"Kode Mono", monospace',
-                }}
-              >
-                <span style={{ letterSpacing: '0.04em' }}>author</span>
+              <label className="probui-label probui-label-inline">
+                <span>author</span>
                 <input
                   type="text"
                   data-ui-probe
+                  className="probui-field"
                   value={author}
                   onChange={(e) => setAuthor(e.target.value)}
                   placeholder="your name"
                   maxLength={80}
-                  style={{
-                    flex: 1,
-                    padding: '3px 8px',
-                    borderRadius: 4,
-                    border: '1px solid rgba(146,176,250,0.3)',
-                    background: 'rgba(3,13,32,0.8)',
-                    color: '#edf2ff',
-                    fontFamily: 'inherit',
-                    fontSize: 11,
-                  }}
                 />
               </label>
             )}
@@ -1373,20 +1379,11 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
             {recent.length > 0 && (
               <select
                 data-ui-probe
+                className="probui-field"
+                aria-label="Recent prompts"
                 value=""
                 onChange={(e) => {
                   if (e.target.value) setPrompt(e.target.value);
-                }}
-                style={{
-                  width: '100%',
-                  marginBottom: 8,
-                  padding: '4px 6px',
-                  borderRadius: 4,
-                  border: '1px solid rgba(146,176,250,0.3)',
-                  background: 'rgba(3,13,32,0.8)',
-                  color: '#edf2ff',
-                  fontFamily: 'inherit',
-                  fontSize: 12,
                 }}
               >
                 <option value="">Recent prompts…</option>
@@ -1400,6 +1397,8 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
 
             <textarea
               ref={textareaRef}
+              className="probui-field"
+              aria-label="Prompt"
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
               placeholder={
@@ -1410,137 +1409,60 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
               onKeyDown={(e) => {
                 if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
                   e.preventDefault();
-                  if (flow === 'todo') addTodo();
+                  if (flow === 'todo') void addTodo();
                   else void send();
                 }
                 if (e.key === 'Escape') closePopup();
               }}
               rows={4}
               disabled={state !== 'idle' && state !== 'error'}
-              style={{
-                width: '100%',
-                resize: 'vertical',
-                padding: 8,
-                borderRadius: 4,
-                border: '1px solid rgba(146,176,250,0.4)',
-                background: 'rgba(3,13,32,0.8)',
-                color: '#edf2ff',
-                fontFamily: 'inherit',
-                fontSize: 13,
-              }}
             />
 
-            {/* A to-do item outlives its element, so it carries no screenshot. */}
-            {flow === 'code' && (
-              <label
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 6,
-                  marginTop: 8,
-                  fontSize: 11,
-                  color: '#92b0fa',
-                  cursor: 'pointer',
-                  userSelect: 'none',
-                }}
-              >
+            {allowCapture && (
+              <label className="probui-check">
                 <input
                   type="checkbox"
                   data-ui-probe
-                  checked={capture}
-                  onChange={(e) => setCapture(e.target.checked)}
+                  checked={captureOn}
+                  onChange={(e) => setCaptureOn(e.target.checked)}
                 />
-                Attach a screenshot (PNG of the element)
+                Attach a screenshot (JPEG of the element)
               </label>
             )}
 
-            <div
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                marginTop: 10,
-                gap: 8,
-              }}
-            >
-              <span
-                style={{
-                  fontSize: 11,
-                  color:
-                    state === 'error'
-                      ? '#ff4e41'
-                      : state === 'sent'
-                        ? '#78d978'
-                        : '#92b0fa',
-                  flex: 1,
-                  wordBreak: 'break-word',
-                }}
-              >
-                {state === 'sending' && 'sending…'}
+            <div className="probui-row probui-between">
+              <span className="probui-status probui-grow" data-state={state}>
+                {state === 'sending' && (flow === 'todo' ? 'capturing…' : 'sending…')}
                 {state === 'sent' && 'sent — cancel to undo'}
                 {state === 'error' && (errorMsg || 'error')}
                 {state === 'idle' &&
                   (flow === 'todo' ? `Cmd+Enter to add · ${todos.length} in the list` : 'Cmd+Enter to send')}
               </span>
-              <div style={{ display: 'flex', gap: 6 }}>
-                {state === 'sent' ? (
+              {state === 'sent' ? (
+                <button
+                  type="button"
+                  data-ui-probe
+                  className="probui-btn probui-btn-danger"
+                  onClick={() => void cancelSend()}
+                >
+                  cancel
+                </button>
+              ) : (
+                <>
+                  <button type="button" data-ui-probe className="probui-btn" onClick={closePopup}>
+                    close
+                  </button>
                   <button
                     type="button"
                     data-ui-probe
-                    onClick={() => void cancelSend()}
-                    style={{
-                      padding: '6px 12px',
-                      borderRadius: 4,
-                      border: '1px solid rgba(255,78,65,0.5)',
-                      background: 'rgba(255,78,65,0.15)',
-                      color: '#ff4e41',
-                      cursor: 'pointer',
-                      fontWeight: 600,
-                      fontSize: 12,
-                    }}
+                    className="probui-btn probui-btn-primary"
+                    onClick={() => (flow === 'todo' ? void addTodo() : void send())}
+                    disabled={!prompt.trim() || state === 'sending'}
                   >
-                    cancel
+                    {flow === 'todo' ? 'add to list' : 'send'}
                   </button>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      data-ui-probe
-                      onClick={closePopup}
-                      style={{
-                        padding: '6px 10px',
-                        borderRadius: 4,
-                        border: '1px solid rgba(255,255,255,0.2)',
-                        background: 'transparent',
-                        color: '#edf2ff',
-                        cursor: 'pointer',
-                        fontSize: 12,
-                      }}
-                    >
-                      close
-                    </button>
-                    <button
-                      type="button"
-                      data-ui-probe
-                      onClick={() => (flow === 'todo' ? addTodo() : void send())}
-                      disabled={!prompt.trim() || state === 'sending'}
-                      style={{
-                        padding: '6px 12px',
-                        borderRadius: 4,
-                        border: 'none',
-                        background: '#6388e3',
-                        color: '#030d20',
-                        cursor: prompt.trim() && state === 'idle' ? 'pointer' : 'not-allowed',
-                        fontWeight: 600,
-                        fontSize: 12,
-                        opacity: state === 'sending' ? 0.6 : 1,
-                      }}
-                    >
-                      {flow === 'todo' ? 'add to list' : 'send'}
-                    </button>
-                  </>
-                )}
-              </div>
+                </>
+              )}
             </div>
           </div>
         </>
