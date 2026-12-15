@@ -72,7 +72,7 @@ function oauthFetch(
   return fetch(`${endpointBase}${path}`, { ...init, headers, credentials: 'same-origin' });
 }
 
-// The capture function the host injects: html2canvas has this shape.
+// The capture function the host injects (the README names a library of this shape).
 export type CaptureFn = (
   el: HTMLElement,
   opts?: { backgroundColor?: string | null; scale?: number; useCORS?: boolean },
@@ -97,22 +97,19 @@ export interface UiProbeProps {
   // mode='oauth' only: returns the CSRF token sent as X-CSRFToken on POST.
   // Default: the `csrftoken` cookie.
   csrfToken?: () => string | null;
-  // false removes every screenshot option (nothing is captured, nothing loaded).
-  allowCapture?: boolean;
-  // Loads the capture library on first use. Default: html2canvas from a CDN;
-  // a host that serves its own assets gives
-  // `() => import('html2canvas').then((m) => m.default)`.
+  // Screenshots exist only when the host gives this loader of its capture
+  // library, called on first use (the README shows the one-line loader).
+  // The kit itself holds no such library and no address of one. Without it there is
+  // no screenshot option at all and nothing is captured.
   loadCapture?: () => Promise<CaptureFn>;
 }
 
-const HTML2CANVAS_CDN = 'https://esm.sh/html2canvas@1.4.1';
-const cdnCapture = (): Promise<CaptureFn> =>
-  import(/* @vite-ignore */ HTML2CANVAS_CDN).then(
-    (mod) => (mod.default as CaptureFn) || (mod as unknown as CaptureFn),
-  );
-
 const MAX_RECENT_PROMPTS = 10;
 const HISTORY_POLL_MS = 2000;
+// Pace of the watch kept on this tab's own prompts while the history is closed.
+const WATCH_POLL_MS = 5000;
+// A prompt the bridge does not list this long after its send is no longer watched.
+const WATCH_LOST_MS = 10000;
 // ui-bridge.mjs keeps only the first 4000 characters of a prompt.
 const PROMPT_LIMIT = 4000;
 const TODO_EXCERPT_CHARS = 300;
@@ -522,6 +519,54 @@ async function readEventStream(
   }
 }
 
+const TERMINAL = new Set(['done', 'ok', 'error', 'canceled']);
+
+// Keeps a view of the bridge's events up to date: the list once, then the
+// event stream; if the stream cannot be opened or breaks, the list again
+// every `pollMs`. Returns the function that stops it.
+function followEvents(
+  doFetch: (path: string, init?: RequestInit) => Promise<Response>,
+  pollMs: number,
+  onList: (events: HistoryEvent[]) => void,
+  onEvent: (evt: HistoryEvent) => void,
+): () => void {
+  let alive = true;
+  let poll = 0;
+  const abort = new AbortController();
+  const load = async () => {
+    try {
+      const resp = await doFetch('/ui-prompts');
+      if (!resp.ok) return;
+      const body = (await resp.json()) as { events?: HistoryEvent[] };
+      if (alive) onList(body.events ?? []);
+    } catch {
+      /* bridge down : keep previous snapshot */
+    }
+  };
+  const follow = async () => {
+    try {
+      const resp = await doFetch('/ui-prompts/events', { signal: abort.signal });
+      const type = resp.headers.get('content-type') ?? '';
+      if (!resp.ok || !resp.body || !type.includes('text/event-stream')) throw new Error('no stream');
+      // What changed between the first load and the opening of the stream.
+      void load();
+      await readEventStream(resp.body, (evt) => {
+        if (alive) onEvent(evt);
+      });
+    } catch {
+      /* no stream: polling below */
+    }
+    if (alive) poll = window.setInterval(load, pollMs);
+  };
+  void load();
+  void follow();
+  return () => {
+    alive = false;
+    abort.abort();
+    window.clearInterval(poll);
+  };
+}
+
 function Outline({ rect }: { rect: DOMRect }) {
   return (
     <div
@@ -573,8 +618,7 @@ export function UiProbe({
   endpointBase,
   authorOverride,
   csrfToken = cookieCsrfToken,
-  allowCapture = true,
-  loadCapture = cdnCapture,
+  loadCapture,
 }: UiProbeProps = {}) {
   const [active, setActive] = useState(false);
   const [hover, setHover] = useState<Element | null>(null);
@@ -583,7 +627,7 @@ export function UiProbe({
   const [state, setState] = useState<State>('idle');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [captureOn, setCaptureOn] = useState(() => readLocalStorage<boolean>(KEY_CAPTURE, false));
-  const capture = allowCapture && captureOn;
+  const capture = !!loadCapture && captureOn;
   const [recent, setRecents] = useState<string[]>(() => readLocalStorage<string[]>(KEY_PROMPTS, []));
   const [flow, setFlow] = useState<Flow>(() => readLocalStorage<Flow>(KEY_FLOW, 'code'));
   const [todos, setTodos] = useState<TodoItem[]>(() => readLocalStorage<TodoItem[]>(KEY_TODOS, []));
@@ -611,6 +655,15 @@ export function UiProbe({
   const [panel, setPanel] = useState<Panel>(null);
   const [historyEvents, setHistoryEvents] = useState<HistoryEvent[]>([]);
   const [historyNote, setHistoryNote] = useState('');
+  // The prompts this tab sent, with the time of their send: they are watched
+  // until they end, history open or not, so that a question is not missed.
+  const [ownSent, setOwnSent] = useState<Record<string, number>>({});
+  const trackSent = useCallback((ids: string[]) => {
+    const now = Date.now();
+    setOwnSent((own) => ({ ...own, ...Object.fromEntries(ids.filter(Boolean).map((id) => [id, now])) }));
+  }, []);
+  const historyRef = useRef<HTMLElement>(null);
+  const scrolledToQuestion = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   // A tap selects on pointerup; the click the browser sends after it must not
   // reach the page (it would follow a link). Swallowed until this timestamp.
@@ -791,7 +844,7 @@ export function UiProbe({
     setErrorMsg(null);
     setEventId(null);
     let dataURL: string | null = null;
-    if (capture) {
+    if (capture && loadCapture) {
       dataURL = await captureElement(selection.element, loadCapture);
     }
     try {
@@ -814,13 +867,16 @@ export function UiProbe({
       // Grace window: the card stays visible for a few seconds with a cancel
       // button, so the user can undo an unintended send. After the delay the
       // popup closes and the probe switches off on its own.
-      if (body.eventId) setEventId(body.eventId);
+      if (body.eventId) {
+        setEventId(body.eventId);
+        trackSent([body.eventId]);
+      }
       setState('sent');
     } catch (e: unknown) {
       setState('error');
       setErrorMsg(String(e));
     }
-  }, [selection, prompt, capture, loadCapture, recent, postPrompt]);
+  }, [selection, prompt, capture, loadCapture, recent, postPrompt, trackSent]);
 
   // Todo mode: the note joins the list and the probe stays on for the next
   // element. The screenshot is taken now, while the element is still there.
@@ -834,7 +890,7 @@ export function UiProbe({
       source: selection.source,
     };
     let missed = false;
-    if (capture) {
+    if (capture && loadCapture) {
       setState('sending');
       item.screenshot = await captureElement(selection.element, loadCapture);
       missed = !item.screenshot;
@@ -898,6 +954,7 @@ export function UiProbe({
       // What already went out leaves the list, so a retry never sends it twice.
       setTodos((list) => list.slice(sent));
       if (batch.length > 0) setSentBatch(batch);
+      trackSent(batch.map((sentPrompt) => sentPrompt.eventId));
     }
   }, [todos, todoBlock, postPrompt]);
 
@@ -974,53 +1031,56 @@ export function UiProbe({
     setErrorMsg(null);
   }, []);
 
+  const showEvents = useCallback((events: HistoryEvent[]) => {
+    setHistoryEvents(events);
+    // Forget the prompts the bridge no longer knows (restart, or pushed out of its memory).
+    setOwnSent((own) => {
+      const kept = Object.entries(own).filter(
+        ([id, sentAt]) => events.some((evt) => evt.eventId === id) || Date.now() - sentAt < WATCH_LOST_MS,
+      );
+      return kept.length === Object.keys(own).length ? own : Object.fromEntries(kept);
+    });
+  }, []);
+  const mergeEvent = useCallback((evt: HistoryEvent) => {
+    setHistoryEvents((list) =>
+      list.some((e) => e.eventId === evt.eventId)
+        ? list.map((e) => (e.eventId === evt.eventId ? evt : e))
+        : [evt, ...list],
+    );
+  }, []);
+
   // While the history panel is open, follow the bridge's event stream: each
   // change Claude pushes shows at once. If the stream cannot be opened or
   // breaks, fall back to polling the list every 2 s.
   useEffect(() => {
     if (panel !== 'history') return;
-    let alive = true;
-    let poll = 0;
-    const abort = new AbortController();
-    const load = async () => {
-      try {
-        const resp = await doFetch('/ui-prompts');
-        if (!resp.ok) return;
-        const body = (await resp.json()) as { events?: HistoryEvent[] };
-        if (alive) setHistoryEvents(body.events ?? []);
-      } catch {
-        /* bridge down : keep previous snapshot */
-      }
-    };
-    const merge = (evt: HistoryEvent) => {
-      if (!alive) return;
-      setHistoryEvents((list) =>
-        list.some((e) => e.eventId === evt.eventId)
-          ? list.map((e) => (e.eventId === evt.eventId ? evt : e))
-          : [evt, ...list],
-      );
-    };
-    const follow = async () => {
-      try {
-        const resp = await doFetch('/ui-prompts/events', { signal: abort.signal });
-        const type = resp.headers.get('content-type') ?? '';
-        if (!resp.ok || !resp.body || !type.includes('text/event-stream')) throw new Error('no stream');
-        // What changed between the first load and the opening of the stream.
-        void load();
-        await readEventStream(resp.body, merge);
-      } catch {
-        /* no stream: polling below */
-      }
-      if (alive) poll = window.setInterval(load, HISTORY_POLL_MS);
-    };
-    void load();
-    void follow();
-    return () => {
-      alive = false;
-      abort.abort();
-      window.clearInterval(poll);
-    };
-  }, [panel, doFetch]);
+    return followEvents(doFetch, HISTORY_POLL_MS, showEvents, mergeEvent);
+  }, [panel, doFetch, showEvents, mergeEvent]);
+
+  // Own prompts that have not ended yet, and those among them where Claude
+  // waits for an answer.
+  const ownEvents = historyEvents.filter((evt) => evt.eventId in ownSent);
+  const inFlight =
+    Object.keys(ownSent).length > ownEvents.length || ownEvents.some((evt) => !TERMINAL.has(evt.status));
+  const questions = ownEvents.filter((evt) => evt.status === 'question').length;
+
+  // History closed: the same follow goes on, at a slower pace when polling,
+  // for as long as one of this tab's prompts is in flight.
+  useEffect(() => {
+    if (panel === 'history' || !inFlight) return;
+    return followEvents(doFetch, WATCH_POLL_MS, showEvents, mergeEvent);
+  }, [panel, inFlight, doFetch, showEvents, mergeEvent]);
+
+  // Opening the history brings the first pending question into view.
+  useEffect(() => {
+    if (panel !== 'history') {
+      scrolledToQuestion.current = false;
+      return;
+    }
+    if (scrolledToQuestion.current || historyEvents.length === 0) return;
+    scrolledToQuestion.current = true;
+    historyRef.current?.querySelector('[data-tone="question"]')?.scrollIntoView({ block: 'nearest' });
+  }, [panel, historyEvents]);
 
   const sendReply = useCallback(
     async (id: string, reply: string) => {
@@ -1053,11 +1113,12 @@ export function UiProbe({
           excerpt: '',
         });
         setHistoryNote(response.ok ? '' : `revert not sent: HTTP ${response.status}`);
+        if (response.ok) trackSent([await eventIdOf(response)]);
       } catch (e: unknown) {
         setHistoryNote(`revert not sent: ${String(e)}`);
       }
     },
-    [postPrompt],
+    [postPrompt, trackSent],
   );
 
   const batchBanner = sentBatch && (
@@ -1089,8 +1150,18 @@ export function UiProbe({
           aria-pressed={panel === 'history'}
           onClick={() => setPanel((cur) => togglePanel(cur, 'history'))}
           title="Toggle the history panel"
+          aria-label={
+            questions > 0
+              ? `History, ${questions} question${questions > 1 ? 's' : ''} waiting for your answer`
+              : 'History'
+          }
         >
           ≡ history
+          {questions > 0 && (
+            <span className="probui-badge" aria-hidden>
+              {questions}
+            </span>
+          )}
         </button>
         {mode !== 'oauth' && (
           <button
@@ -1157,7 +1228,7 @@ export function UiProbe({
               ))}
             </ol>
           )}
-          {allowCapture && (
+          {loadCapture && (
             <p className="probui-note probui-note-soft">
               Screenshots are kept in memory only: after a page reload the list is still here, without them.
             </p>
@@ -1234,7 +1305,7 @@ export function UiProbe({
         </aside>
       )}
       {panel === 'history' && (
-        <aside data-ui-probe role="dialog" aria-label="UI probe history" className="probui-panel">
+        <aside ref={historyRef} data-ui-probe role="dialog" aria-label="UI probe history" className="probui-panel">
           <header className="probui-row probui-between">
             <span className="probui-title">History · {historyEvents.length}</span>
             <button type="button" data-ui-probe className="probui-btn probui-btn-small" onClick={() => setPanel(null)}>
@@ -1422,7 +1493,7 @@ export function UiProbe({
               disabled={state !== 'idle' && state !== 'error'}
             />
 
-            {allowCapture && (
+            {loadCapture && (
               <label className="probui-check">
                 <input
                   type="checkbox"

@@ -71,6 +71,19 @@
   color: var(--probui-on-accent);
 }
 
+/* Questions waiting for an answer, on the history button. */
+.probui-badge {
+  display: inline-block;
+  min-width: 16px;
+  margin-left: 6px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--probui-warning);
+  color: var(--probui-on-accent);
+  font-weight: 700;
+  text-align: center;
+}
+
 /* Side panels and the prompt popup share one spot above the dock. */
 .probui-panel {
   position: fixed;

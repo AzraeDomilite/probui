@@ -39,7 +39,7 @@ A developer clicks on *any piece of the UI*, ticks *attach screenshot* if they w
 - **Front**: React 18+, Vite (uses `import.meta.env.DEV` and dynamic imports). Written in TypeScript; if your project is plain JS, strip the annotations and rename to `.jsx`.
 - **Back**: Node 18+ (ES modules + `node:http` + `node:crypto`). No npm dependencies.
 - **Claude Code** in a terminal next to it, with access to the `Monitor` tool and `Bash` (to push status back).
-- **(Optional)** screenshots need `html2canvas`. By default it is loaded from `esm.sh` the first time a capture is taken; a host that serves its own assets installs `html2canvas@1.4.1` and passes `loadCapture` (§7), or turns captures off with `allowCapture={false}`.
+- **(Optional)** screenshots: the kit loads nothing from outside. Install `html2canvas` in your project (`npm install --save-exact html2canvas@1.4.1`) and pass `loadCapture` (§7). Without that prop there is no screenshot option.
 
 ## 3. Install in a target project
 
@@ -212,7 +212,7 @@ The history panel shows the question with an answer box. When the author answers
 [ui-prompt-reply] {"eventId":"a7b3…","t":"2026-11-24T15:43:02.511Z","author":"alice","reply":"desktop only"}
 ```
 
-and puts the event back to `running`. Ask one question at a time: a reply is accepted only while the status is `question` (409 otherwise). The exchange stays on the event (`replies: [{t, question, reply}]` in `GET /ui-prompt/<id>`). The author sees the question only when the history panel is open, so do not block on it forever.
+and puts the event back to `running`. Ask one question at a time: a reply is accepted only while the status is `question` (409 otherwise). The exchange stays on the event (`replies: [{t, question, reply}]` in `GET /ui-prompt/<id>`). The tab that sent the prompt keeps watching it until it ends, history panel open or closed, and shows a badge on its history button while a question waits. A tab that was reloaded or closed since no longer watches, so do not block on an answer forever.
 
 ### 4.5 `commit`, and what a revert looks like
 
@@ -237,12 +237,12 @@ curl -s http://127.0.0.1:8766/ui-prompt/<eventId>/screenshot > /tmp/probui.b64
 2. Click the button **or** press **Alt + U** → targeting mode.
 3. Each hovered element is outlined in blue. On a touch screen there is no hover: tap the element.
 4. Click (or tap) an element → popup with the CSS selector, the component and source file under the dev server, and a textarea.
-5. **(Opt-in)** check *Attach a screenshot*: on the next send, a compressed JPEG of the element is captured (via html2canvas, loaded on first use) and attached. Checkbox state is persisted in localStorage.
+5. **(Opt-in, when the host passes `loadCapture`)** check *Attach a screenshot*: on the next send, a compressed JPEG of the element is captured (via html2canvas, loaded on first use) and attached. Checkbox state is persisted in localStorage.
 6. **(Nav)** arrows ↑/↓ at the top of the popup to go to the parent or first child before sending — the outline follows.
 7. **(History)** *Recent prompts* dropdown with the last 10 sent prompts (localStorage), replay any with one click.
 8. Type the prompt, press **Cmd/Ctrl + Enter** to send.
 9. The popup shows `sending…` then `sent — cancel to undo` for 4 s (the prompt has not reached Claude yet: *cancel* takes it back), then closes.
-10. **≡ history** lists the prompts and updates live on every status Claude pushes: `in_progress` / `editing` + file / `done` / `error`. A **question** from Claude shows there with an answer box; a `done` entry with a commit has a **revert** button, which sends Claude a new prompt asking to undo that commit.
+10. **≡ history** lists the prompts and updates live on every status Claude pushes: `in_progress` / `editing` + file / `done` / `error`. A **question** from Claude shows there with an answer box, and while the panel is closed the history button carries a badge with the number of questions waiting (clicking it opens the history on the first one); a `done` entry with a commit has a **revert** button, which sends Claude a new prompt asking to undo that commit.
 11. **Esc** at any time to leave the popup, or click *close*.
 
 ### Two modes: code and todo
@@ -251,7 +251,7 @@ The `◇ code` / `☑ todo · N` button opens the mode panel (the popup also has
 
 - **code** (default): each prompt goes to Claude as soon as it is sent, as described above.
 - **todo**: *add to list* (or Cmd/Ctrl + Enter) stores the element and the note in a to-do list, and the probe stays on for the next element. The list survives a reload (localStorage). *send list* sends one prompt per item, in order. With **Send the whole list as one block** checked, the items go out as a single event carrying structured `items` (§4.3), 50 per block; the rest stays in the list for the next send. Items already sent leave the list, so a retry after an error never sends one twice.
-- **Screenshots in todo mode**: with *Attach a screenshot* ticked, the capture is taken when the item is added (the element may be gone later) and shown as a thumbnail in the list. Captures live in memory only: after a page reload the list is still there, without them. One request carries about 2 MB of captures; in a block, the items over that budget go without theirs and the panel names them.
+- **Screenshots in todo mode** (hosts that pass `loadCapture`): with *Attach a screenshot* ticked, the capture is taken when the item is added (the element may be gone later) and shown as a thumbnail in the list. Captures live in memory only: after a page reload the list is still there, without them. One request carries about 2 MB of captures; in a block, the items over that budget go without theirs and the panel names them.
 - **Cancel a list send**: for 4 s after *send list*, a *cancel all* button cancels every prompt of that send. Only the items the bridge confirms it had not dispatched yet go back to the list; the panel says how many had already reached Claude.
 
 ## 6. Bridge HTTP API
@@ -328,8 +328,7 @@ A relay-only deployment on a shared machine: `UI_BRIDGE_PORT=8767 UI_BRIDGE_ORIG
 | `endpointBase` | — | oauth: path of the relay. loopback: bridge URL used when the user set none in ⚙ bridge. |
 | `authorOverride` | — | Replaces the editable author field. |
 | `csrfToken` | reads the `csrftoken` cookie | oauth only: `() => string \| null`, the token sent as `X-CSRFToken` on POST. Pass your own reader when the cookie has another name. |
-| `allowCapture` | `true` | `false` removes every screenshot option; nothing is captured and the capture library is never loaded. |
-| `loadCapture` | html2canvas 1.4.1 from `esm.sh` | `() => Promise<capture>` where `capture(el, opts)` resolves to a canvas (the html2canvas signature). Self-hosted: `npm install --save-exact html2canvas@1.4.1` and pass `loadCapture={() => import('html2canvas').then((m) => m.default)}`. |
+| `loadCapture` | none: no screenshots | `() => Promise<capture>` where `capture(el, opts)` resolves to a canvas (the html2canvas signature), called on first use. Screenshots (the checkbox, the code-mode capture, the per-item capture) exist **only** when this prop is passed: `loadCapture={() => import('html2canvas').then((m) => m.default)}`. |
 
 ### Styles / colors
 
@@ -358,7 +357,7 @@ The default values are a dark blue look with the **Lato** and **Kode Mono** font
 ### localStorage keys
 
 - `probui.recent_prompts.v1`: list of the last 10 prompts.
-- `probui.capture_enabled.v1`: state of the *Attach a screenshot* checkbox.
+- `probui.capture_enabled.v1`: state of the *Attach a screenshot* checkbox (used only with `loadCapture`).
 - `probui.flow.v1`: current mode, `code` or `todo`.
 - `probui.todos.v1`: the to-do list not sent yet (never its screenshots).
 - `probui.todo_block.v1`: state of the *Send the whole list as one block* checkbox.
@@ -371,7 +370,7 @@ The default values are a dark blue look with the **Lato** and **Kode Mono** font
 - **Strict CORS**: a closed allowlist; a request from another origin gets no CORS header. `UI_BRIDGE_ORIGINS` replaces or closes it, `UI_BRIDGE_EXTRA_ORIGINS` extends it (§7).
 - **Size limits**: see §6.
 - **No execution**: the bridge only writes to stdout and relays statuses. Actual execution comes from Claude Code, which asks the user for permission as for any file edit. The `commit` Claude reports is validated as a hexadecimal hash by the bridge and again by the overlay before it is put in a revert prompt.
-- **Screenshot opt-in**: disabled by default, the user explicitly ticks it; the capture library is loaded only on first use. A capture can carry whatever the page shows: a host whose pages show other people's data should pass `allowCapture={false}`.
+- **Screenshots only on the host's decision**: the kit holds no capture library and no CDN address. The option exists only when the host passes `loadCapture`; it is then off by default and the user ticks it. A capture can carry whatever the page shows: a host whose pages show other people's data should not pass the prop.
 - **Source file names**: `source` is read from React's development build only; a production build sends none.
 
 **Do not ship `VITE_UI_PROBE=1` to real production** — it's a dev tool. The flag is fine on an internal staging.
@@ -470,7 +469,7 @@ Add a **whitelist check** before forwarding : OAuth auth proves who the user is,
 - **html2canvas has blind spots**: `@font-face` without CORS, some cross-origin `background-image`, complex SVG filters, modern colour functions. The JPEG (quality 0.7, longest side 1600 px at most) is a useful "sketch", not a pixel-perfect capture.
 - **Approximate selector**: `buildSelector` does its best with `nth-of-type` + a semantic class, 8 levels deep max. Shadow DOMs aren't traversed. The ↑/↓ arrows let you fix after the fact.
 - **Live history falls back to polling**: if the event stream cannot be opened or breaks, the history panel polls every 2 s until it is reopened.
-- **Questions are seen in the history panel only**: the popup closes 4 s after a send, so a question Claude asks later shows when the author opens the history.
+- **The question badge belongs to the tab that sent the prompt**: that tab watches its own prompts until they end (event stream, else a poll every 5 s). After a reload, a pending question shows in the history panel but no longer on the button.
 - **`source` needs React 18 under a dev server**: it is read from the debug information React 18's development build keeps on its fibers; React 19 no longer records it, and a production build never does.
 
 ## 9.1. Upgrading from the first version
