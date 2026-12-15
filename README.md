@@ -473,6 +473,17 @@ Add a **whitelist check** before forwarding : OAuth auth proves who the user is,
 - **Questions are seen in the history panel only**: the popup closes 4 s after a send, so a question Claude asks later shows when the author opens the history.
 - **`source` needs React 18 under a dev server**: it is read from the debug information React 18's development build keeps on its fibers; React 19 no longer records it, and a production build never does.
 
+## 9.1. Upgrading from the first version
+
+Restart the bridge on the new `ui-bridge.mjs` (and re-attach its Monitor) **before** the new overlay or relay goes live. Against an old bridge:
+
+- a relay with the ownership checks refuses every cancel and reply (403): the old `GET /ui-prompt/<id>` does not name the author;
+- *cancel all* cancels the prompts but puts nothing back in the list (the old cancel answers 204 without `inGrace`);
+- `items`, `context`, `source` and `commit` are ignored, and a block longer than 4000 characters reaches Claude cut;
+- the history polls (no `/ui-prompts/events`).
+
+What changed for existing clients of the bridge: cancel answers `200 {eventId, canceled, inGrace}` instead of `204`; `GET /ui-prompt/<id>` returns the full event summary; a request from an origin outside the allowlist gets no CORS header at all (it used to get one naming `http://localhost:5173`); a `screenshot` must be a `data:image/…` URL; captures are JPEG.
+
 ## 10. Kit files
 
 | File | Role |

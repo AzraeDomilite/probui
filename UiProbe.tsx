@@ -947,9 +947,13 @@ export function UiProbe({
   const cancelSend = useCallback(async () => {
     if (eventId) {
       try {
-        await doFetch(`/ui-prompt/${eventId}/cancel`, { method: 'POST' });
-      } catch {
-        /* best-effort: close anyway */
+        const response = await doFetch(`/ui-prompt/${eventId}/cancel`, { method: 'POST' });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      } catch (e: unknown) {
+        // The prompt is still on its way: say so, do not close as if it were taken back.
+        setState('error');
+        setErrorMsg(`cancel failed (${String(e)}): the prompt is still sent`);
+        return;
       }
     }
     resetAll();
