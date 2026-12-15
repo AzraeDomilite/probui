@@ -107,6 +107,7 @@ interface Selection {
 
 type State = 'idle' | 'sending' | 'sent' | 'error';
 type Flow = 'code' | 'todo';
+type Panel = 'history' | 'settings' | 'todo' | null;
 
 export interface TodoItem {
   note: string;
@@ -115,15 +116,18 @@ export interface TodoItem {
   url: string;
 }
 
+const TODO_BLOCK_HEAD = 'To-do list (';
+
 // One prompt for the whole list. The bridge would silently cut it at
 // PROMPT_LIMIT, so a list that does not fit drops its HTML excerpts first,
 // then is refused (null) rather than truncated.
 export function todoBlockPrompt(items: TodoItem[], pageUrl: string): string | null {
   const render = (withHtml: boolean) =>
     [
-      `To-do list (${items.length} item${items.length > 1 ? 's' : ''}). Handle every item; each one names the element it applies to.`,
+      `${TODO_BLOCK_HEAD}${items.length} item${items.length > 1 ? 's' : ''}). Handle every item; each one names the element it applies to.`,
       ...items.map((item, i) => {
-        const lines = [`${i + 1}. ${item.note}`, `   element: ${item.selector}`];
+        // Continuation lines of a multi-line note stay indented under their number.
+        const lines = [`${i + 1}. ${item.note.replace(/\n/g, '\n   ')}`, `   element: ${item.selector}`];
         if (item.url !== pageUrl) lines.push(`   page: ${item.url}`);
         if (withHtml) {
           const html = item.excerpt.replace(/\s+/g, ' ');
@@ -137,6 +141,16 @@ export function todoBlockPrompt(items: TodoItem[], pageUrl: string): string | nu
     if (text.length <= PROMPT_LIMIT) return text;
   }
   return null;
+}
+
+// The history shows a block as the first line of each note, not as its first
+// 180 characters (which were only the header). null for any other prompt.
+export function todoBlockNotes(prompt: string): string[] | null {
+  if (!prompt.startsWith(TODO_BLOCK_HEAD)) return null;
+  return prompt
+    .split('\n')
+    .filter((line) => /^\d+\. /.test(line))
+    .map((line) => line.replace(/^\d+\. /, ''));
 }
 
 function FlowSwitch({ flow, onChange }: { flow: Flow; onChange: (flow: Flow) => void }) {
@@ -351,7 +365,6 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
   const [flow, setFlow] = useState<Flow>(() => readLocalStorage<Flow>(KEY_FLOW, 'code'));
   const [todos, setTodos] = useState<TodoItem[]>(() => readLocalStorage<TodoItem[]>(KEY_TODOS, []));
   const [todoBlock, setTodoBlock] = useState(() => readLocalStorage<boolean>(KEY_TODO_BLOCK, false));
-  const [todoOpen, setTodoOpen] = useState(false);
   const [todoState, setTodoState] = useState<State>('idle');
   const [todoMessage, setTodoMessage] = useState('');
   const [authorLocal, setAuthorLocal] = useState(() => readLocalStorage<string>(KEY_AUTHOR, ''));
@@ -359,7 +372,6 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
   const setAuthor = setAuthorLocal;
   const [bridgeUrl, setBridgeUrl] = useState(() => readLocalStorage<string>(KEY_BRIDGE_URL, ''));
   const [token, setToken] = useState(() => readLocalStorage<string>(KEY_TOKEN, ''));
-  const [settingsOpen, setSettingsOpen] = useState(false);
   const oauthBase = (endpointBase || '').replace(/\/+$/, '');
 
   const doFetch = useCallback(
@@ -369,7 +381,8 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
   );
   const [eventId, setEventId] = useState<string | null>(null);
   const [rectTick, setRectTick] = useState(0);
-  const [historyOpen, setHistoryOpen] = useState(false);
+  // One side panel at a time: they all open at the same spot.
+  const [panel, setPanel] = useState<Panel>(null);
   const [historyEvents, setHistoryEvents] = useState<HistoryEvent[]>([]);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
@@ -578,6 +591,8 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
       }
       setTodoState('sent');
       setTodoMessage(todoBlock ? 'sent as one prompt' : `sent ${sent} prompt${sent > 1 ? 's' : ''}`);
+      // Their progress is followed in the history.
+      setPanel('history');
     } catch (e: unknown) {
       setTodoState('error');
       setTodoMessage(String(e));
@@ -625,7 +640,7 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
   // Poll the bridge when the history panel is open. 2 s cadence is enough
   // for Claude's status pushes to feel live without flooding the loopback.
   useEffect(() => {
-    if (!historyOpen) return;
+    if (panel !== 'history') return;
     let alive = true;
     const load = async () => {
       try {
@@ -643,7 +658,7 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
       alive = false;
       window.clearInterval(t);
     };
-  }, [historyOpen, doFetch]);
+  }, [panel, doFetch]);
 
   const button = useMemo(
     () => (
@@ -682,7 +697,7 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
       <button
         type="button"
         data-ui-probe
-        onClick={() => setHistoryOpen((v) => !v)}
+        onClick={() => setPanel((cur) => (cur === 'history' ? null : 'history'))}
         title="Toggle the history panel"
         style={{
           position: 'fixed',
@@ -691,9 +706,9 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
           zIndex: 2147483646,
           padding: '8px 12px',
           borderRadius: 999,
-          border: `1px solid ${historyOpen ? '#6388e3' : 'rgba(255,255,255,0.3)'}`,
-          background: historyOpen ? '#6388e3' : 'rgba(10,30,65,0.8)',
-          color: historyOpen ? '#030d20' : '#edf2ff',
+          border: `1px solid ${panel === 'history' ? '#6388e3' : 'rgba(255,255,255,0.3)'}`,
+          background: panel === 'history' ? '#6388e3' : 'rgba(10,30,65,0.8)',
+          color: panel === 'history' ? '#030d20' : '#edf2ff',
           fontFamily: '"Kode Mono", monospace',
           fontSize: 12,
           letterSpacing: '0.04em',
@@ -706,7 +721,7 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
         ≡ history
       </button>
     ),
-    [historyOpen],
+    [panel],
   );
 
   const settingsButton = useMemo(
@@ -714,7 +729,7 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
       <button
         type="button"
         data-ui-probe
-        onClick={() => setSettingsOpen((v) => !v)}
+        onClick={() => setPanel((cur) => (cur === 'settings' ? null : 'settings'))}
         title="Bridge URL and token"
         style={{
           position: 'fixed',
@@ -723,9 +738,9 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
           zIndex: 2147483646,
           padding: '8px 12px',
           borderRadius: 999,
-          border: `1px solid ${settingsOpen ? '#6388e3' : 'rgba(255,255,255,0.3)'}`,
-          background: settingsOpen ? '#6388e3' : 'rgba(10,30,65,0.8)',
-          color: settingsOpen ? '#030d20' : '#edf2ff',
+          border: `1px solid ${panel === 'settings' ? '#6388e3' : 'rgba(255,255,255,0.3)'}`,
+          background: panel === 'settings' ? '#6388e3' : 'rgba(10,30,65,0.8)',
+          color: panel === 'settings' ? '#030d20' : '#edf2ff',
           fontFamily: '"Kode Mono", monospace',
           fontSize: 12,
           letterSpacing: '0.04em',
@@ -738,7 +753,7 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
         ⚙ bridge
       </button>
     ),
-    [settingsOpen, mode],
+    [panel, mode],
   );
 
   const todoButton = useMemo(
@@ -746,7 +761,7 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
       <button
         type="button"
         data-ui-probe
-        onClick={() => setTodoOpen((v) => !v)}
+        onClick={() => setPanel((cur) => (cur === 'todo' ? null : 'todo'))}
         title="Probe mode and to-do list"
         style={{
           position: 'fixed',
@@ -755,9 +770,9 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
           zIndex: 2147483646,
           padding: '8px 12px',
           borderRadius: 999,
-          border: `1px solid ${todoOpen ? '#6388e3' : 'rgba(255,255,255,0.3)'}`,
-          background: todoOpen ? '#6388e3' : 'rgba(10,30,65,0.8)',
-          color: todoOpen ? '#030d20' : '#edf2ff',
+          border: `1px solid ${panel === 'todo' ? '#6388e3' : 'rgba(255,255,255,0.3)'}`,
+          background: panel === 'todo' ? '#6388e3' : 'rgba(10,30,65,0.8)',
+          color: panel === 'todo' ? '#030d20' : '#edf2ff',
           fontFamily: '"Kode Mono", monospace',
           fontSize: 12,
           letterSpacing: '0.04em',
@@ -770,7 +785,7 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
         {flow === 'todo' ? `☑ todo · ${todos.length}` : '◇ code'}
       </button>
     ),
-    [todoOpen, mode, flow, todos.length],
+    [panel, mode, flow, todos.length],
   );
 
   return (
@@ -779,7 +794,7 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
       {historyButton}
       {settingsButton}
       {todoButton}
-      {todoOpen && (
+      {panel === 'todo' && (
         <aside
           data-ui-probe
           role="dialog"
@@ -812,7 +827,7 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
             <button
               type="button"
               data-ui-probe
-              onClick={() => setTodoOpen(false)}
+              onClick={() => setPanel(null)}
               style={{
                 padding: '2px 8px',
                 borderRadius: 4,
@@ -936,7 +951,7 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
           </div>
         </aside>
       )}
-      {settingsOpen && (
+      {panel === 'settings' && (
         <aside
           data-ui-probe
           role="dialog"
@@ -981,7 +996,7 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
             <button
               type="button"
               data-ui-probe
-              onClick={() => setSettingsOpen(false)}
+              onClick={() => setPanel(null)}
               style={{
                 padding: '2px 8px',
                 borderRadius: 4,
@@ -1060,7 +1075,7 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
           </p>
         </aside>
       )}
-      {historyOpen && (
+      {panel === 'history' && (
         <aside
           data-ui-probe
           role="dialog"
@@ -1107,7 +1122,7 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
             <button
               type="button"
               data-ui-probe
-              onClick={() => setHistoryOpen(false)}
+              onClick={() => setPanel(null)}
               style={{
                 padding: '2px 8px',
                 borderRadius: 4,
@@ -1129,6 +1144,7 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
             <ul style={{ listStyle: 'none', padding: 0, margin: 0, display: 'flex', flexDirection: 'column', gap: 8 }}>
               {historyEvents.map((evt) => {
                 const tone = statusTone(evt.status, evt.emitted);
+                const blockNotes = todoBlockNotes(evt.prompt);
                 return (
                   <li
                     key={evt.eventId}
@@ -1180,16 +1196,26 @@ export function UiProbe({ mode = 'loopback', endpointBase, authorOverride }: UiP
                         </span>
                       )}
                     </div>
-                    <div
-                      style={{
-                        fontSize: 13,
-                        lineHeight: 1.4,
-                        whiteSpace: 'pre-wrap',
-                        wordBreak: 'break-word',
-                      }}
-                    >
-                      {evt.prompt.length > 180 ? evt.prompt.slice(0, 179) + '…' : evt.prompt}
-                    </div>
+                    {blockNotes ? (
+                      <ol style={{ margin: 0, paddingLeft: 20, fontSize: 13, lineHeight: 1.4 }}>
+                        {blockNotes.map((note, i) => (
+                          <li key={i} style={{ wordBreak: 'break-word' }}>
+                            {note.length > 120 ? note.slice(0, 119) + '…' : note}
+                          </li>
+                        ))}
+                      </ol>
+                    ) : (
+                      <div
+                        style={{
+                          fontSize: 13,
+                          lineHeight: 1.4,
+                          whiteSpace: 'pre-wrap',
+                          wordBreak: 'break-word',
+                        }}
+                      >
+                        {evt.prompt.length > 180 ? evt.prompt.slice(0, 179) + '…' : evt.prompt}
+                      </div>
+                    )}
                     {evt.selector && (
                       <div
                         style={{
