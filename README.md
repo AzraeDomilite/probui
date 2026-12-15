@@ -1,6 +1,6 @@
 # probui — UI probe for editing a UI with Claude Code
 
-*Portable kit. Two files, Node ≥ 18 and React 18+. A React+Vite project can integrate it in 10 minutes and let its team request UI tweaks from Claude by clicking on elements, then see live what Claude edits.*
+*Portable kit. Three files, Node ≥ 18 and React 18+. A React+Vite project can integrate it in 10 minutes and let its team request UI tweaks from Claude by clicking on elements, then see live what Claude edits.*
 
 ## 1. What it is
 
@@ -13,14 +13,14 @@ Full flow:
 │  Browser (dev)     │   ② targeting mode: each hovered element is outlined
 │  UiProbe.tsx       │   ③ click an element → popup
 │                    │   ↕  ↑/↓: DOM nav parent / child
-│                    │   ☑ opt-in: attach a PNG screenshot (html2canvas)
+│                    │   ☑ opt-in: attach a JPEG screenshot (html2canvas)
 │                    │   ④ text + Cmd+Enter → POST /ui-prompt
-│                    │   ← 201 {eventId}, SSE opened on /ui-prompt/<id>/events
+│                    │   ← 201 {eventId}; history follows /ui-prompts/events (SSE)
 └────────┬───────────┘
          │  HTTP loopback, 127.0.0.1:8766
          ▼
 ┌────────────────────┐   ⑤ bridge validates, stores, emits [ui-prompt] {...} on stdout
-│  ui-bridge.mjs     │   ⑥ serves the PNG (base64) via /screenshot on demand
+│  ui-bridge.mjs     │   ⑥ serves the image (data URL) via /screenshot on demand
 │  (Node, ES modules)│
 └────────┬───────────┘
          │  stdout (each [ui-prompt] = one NDJSON line)
@@ -28,30 +28,31 @@ Full flow:
 ┌────────────────────┐   ⑦ Monitor catches, Claude reads, edits the source file
 │  Claude Code       │   ⑧ along the way Claude POSTs /ui-prompt/<id>/status
 │  Monitor({…}) +    │       {status: "editing", filePath: "src/X.tsx"}
-│  return curl       │   ⑨ bridge pushes that status to SSE subscribers → popup
-└────────────────────┘       updates live.
+│  return curl       │   ⑨ bridge pushes that status to SSE subscribers → the
+└────────────────────┘       history panel updates live.
 ```
 
-A developer clicks on *any piece of the UI*, ticks *attach screenshot* if they want to attach a PNG, types "increase the spacing and italicize the title", presses Cmd+Enter. The popup stays open and shows *"editing src/components/Title.tsx"* then *"✓ done, 3 lines changed"*.
+A developer clicks on *any piece of the UI*, ticks *attach screenshot* if they want one attached, types "increase the spacing and italicize the title", presses Cmd+Enter. The history panel shows *"editing src/components/Title.tsx"* then *"✓ done, 3 lines changed"*.
 
 ## 2. Requirements
 
 - **Front**: React 18+, Vite (uses `import.meta.env.DEV` and dynamic imports). Written in TypeScript; if your project is plain JS, strip the annotations and rename to `.jsx`.
 - **Back**: Node 18+ (ES modules + `node:http` + `node:crypto`). No npm dependencies.
 - **Claude Code** in a terminal next to it, with access to the `Monitor` tool and `Bash` (to push status back).
-- **(Optional)** outbound network on first screenshot: `html2canvas` is loaded dynamically from `esm.sh` the first time the checkbox is ticked. Cached after.
+- **(Optional)** screenshots need `html2canvas`. By default it is loaded from `esm.sh` the first time a capture is taken; a host that serves its own assets installs `html2canvas@1.4.1` and passes `loadCapture` (§7), or turns captures off with `allowCapture={false}`.
 
 ## 3. Install in a target project
 
-### 3.1 Copy the two files
+### 3.1 Copy the three files
 
 ```
 <your_project>/
 ├── frontend/src/dev/UiProbe.tsx      # (from ./UiProbe.tsx)
+├── frontend/src/dev/uiProbe.css      # (from ./uiProbe.css, next to UiProbe.tsx)
 └── scripts/ui-bridge.mjs             # (from ./ui-bridge.mjs)
 ```
 
-The paths above are an example convention — adapt to your project layout. If you change the path of `UiProbe.tsx`, update the dynamic import in step 3.2.
+The paths above are an example convention — adapt to your project layout. If you change the path of `UiProbe.tsx`, update the dynamic import in step 3.2. `UiProbe.tsx` and `ui-bridge.mjs` are meant to stay byte-identical to the kit in every project: what differs per host goes in `uiProbe.css` (look), in props (§7) and in env vars (§7).
 
 ### 3.2 Add the snippet to the front entry point
 
@@ -106,7 +107,7 @@ In a separate terminal:
 
 ```bash
 node scripts/ui-bridge.mjs
-# [ui-bridge] listening on 127.0.0.1:8766 (SSE + screenshot + status)
+# [ui-bridge] listening on 127.0.0.1:8766 (no auth (loopback))
 ```
 
 Override the port:
@@ -130,9 +131,27 @@ Monitor({
 
 Each `[ui-prompt] {…}` line from the script becomes a notification in the chat. Claude reads the payload, finds the source file for the received selector, edits it, and **pushes the status back** (see §4).
 
-## 4. How Claude Code pushes the status back to the popup
+## 4. What the listening Claude Code session reads and sends
 
-Claude Code receives an event like `[ui-prompt] {eventId: "abc-123", prompt, selector, ...}`. To keep the popup informed, it POSTs JSON to `http://127.0.0.1:8766/ui-prompt/<eventId>/status`. Three to five typical statuses:
+This section is the contract for the session that holds the bridge's stdout. Everything below goes through plain HTTP on the bridge (add `-H "Authorization: Bearer $UI_BRIDGE_TOKEN"` when the bridge has a token).
+
+### 4.1 Lines on stdout
+
+| Line | When | Payload |
+|---|---|---|
+| `[ui-prompt] {…}` | 4 s after a prompt was sent, unless it was canceled meanwhile | `eventId, t, author, prompt, selector, url, excerpt, viewport, hasScreenshot` and, when present, `context`, `source`, `items` |
+| `[ui-prompt-cancel] {"eventId","t"}` | the author canceled a prompt that had already been dispatched | stop working on it if nothing was changed yet |
+| `[ui-prompt-reply] {"eventId","t","author","reply"}` | the author answered a question you asked (§4.4) | resume the work on `eventId` with that answer |
+
+Optional fields of `[ui-prompt]`:
+
+- `context`: `{theme, lang, viewport: {w, h}, title, path}` — how the author sees the page: `theme` is `data-theme` of `<html>` if set, else the system preference (`dark` / `light`); `lang` is `<html lang>`; `path` is the pathname with the query string.
+- `source`: `{component, file, line}` — only when the page runs under the Vite dev server: the React component that rendered the element and the file and line where the element's JSX is written (`file` relative to the project root). Start there instead of searching for the selector. Absent in a production build.
+- `items`: a to-do list sent as one block (§4.3).
+
+### 4.2 Status updates
+
+POST JSON to `/ui-prompt/<eventId>/status`. Fields: `status` (free text, 32 chars), `message?` (1000 chars), `filePath?` (500 chars), `commit?`.
 
 ```bash
 # On reception:
@@ -145,10 +164,10 @@ curl -s -X POST http://127.0.0.1:8766/ui-prompt/<eventId>/status \
   -H 'content-type: application/json' \
   -d '{"status":"editing","filePath":"src/components/Title.tsx","message":"3-line patch"}'
 
-# On completion:
+# On completion, with the commit that holds the change:
 curl -s -X POST http://127.0.0.1:8766/ui-prompt/<eventId>/status \
   -H 'content-type: application/json' \
-  -d '{"status":"done","filePath":"src/components/Title.tsx","message":"commit a1b2c3d"}'
+  -d '{"status":"done","filePath":"src/components/Title.tsx","commit":"a1b2c3d","message":"heading enlarged"}'
 
 # On error:
 curl -s -X POST http://127.0.0.1:8766/ui-prompt/<eventId>/status \
@@ -156,87 +175,181 @@ curl -s -X POST http://127.0.0.1:8766/ui-prompt/<eventId>/status \
   -d '{"status":"error","message":"selector not found in sources"}'
 ```
 
-The popup listens on `GET /ui-prompt/<eventId>/events` as SSE. On each POST, subscribers receive the current state and the popup updates live. Statuses `done` and `ok` close the loop in green, `error` in red, others (`in_progress`, `editing`, …) in gray.
+Status values the overlay knows:
 
-To fetch the attached screenshot (if the user ticked the option):
+| `status` | Shown as | Meaning |
+|---|---|---|
+| `pending` | waiting | set by the bridge: inside the 4 s cancel window, not on stdout yet |
+| `dispatched` | running | set by the bridge when `[ui-prompt]` is emitted |
+| `running` | running | set by the bridge when the author answers a question |
+| `question` | question + answer box | you ask the author something (§4.4) |
+| `done`, `ok` | done | finished; with a valid `commit` the overlay offers *revert* (§4.5) |
+| `error` | error | failed, `message` says why |
+| `canceled` | canceled | set by the bridge on cancel |
+| anything else (`in_progress`, `editing`, …) | the text itself, as running | free-form progress |
+
+### 4.3 A to-do list sent as one block: `items`
+
+When the author sends a list as one block, the event has `items: [{note, selector, url, excerpt, source, hasScreenshot}]` (50 items at most, in the author's order). Work from `items`: one entry per change, each with the element it applies to. `prompt` still holds the same list as text (`To-do list (N items). …`), for the history and for listeners that only read `prompt`; it is capped at 4000 characters and may be cut, `items` is not.
+
+The capture of item `i` (0-based), when `hasScreenshot` is true:
 
 ```bash
-curl -s http://127.0.0.1:8766/ui-prompt/<eventId>/screenshot > /tmp/probui.png.b64
-# response is the `data:image/png;base64,...` data URL, decode it.
+curl -s "http://127.0.0.1:8766/ui-prompt/<eventId>/screenshot?item=<i>"
+```
+
+### 4.4 Asking the author a question
+
+```bash
+curl -s -X POST http://127.0.0.1:8766/ui-prompt/<eventId>/status \
+  -H 'content-type: application/json' \
+  -d '{"status":"question","message":"Larger on phones too, or desktop only?"}'
+```
+
+The history panel shows the question with an answer box. When the author answers, the bridge prints
+
+```
+[ui-prompt-reply] {"eventId":"a7b3…","t":"2026-11-24T15:43:02.511Z","author":"alice","reply":"desktop only"}
+```
+
+and puts the event back to `running`. Ask one question at a time: a reply is accepted only while the status is `question` (409 otherwise). The exchange stays on the event (`replies: [{t, question, reply}]` in `GET /ui-prompt/<id>`). The author sees the question only when the history panel is open, so do not block on it forever.
+
+### 4.5 `commit`, and what a revert looks like
+
+Send `commit` (the full or abbreviated hash, 7 to 40 lowercase hexadecimal characters) with the `done` status once the change is committed. Anything else in `commit` is dropped by the bridge. For a done event with a commit, the overlay shows a *revert* button; clicking it sends a **new** prompt through the normal route, with the selector and URL of the original event:
+
+```
+Revert commit <sha> (probe event <original eventId>): undo that change and nothing else.
+```
+
+Handle it like any prompt (`git revert <sha>`, then `done` with the new commit).
+
+### 4.6 Screenshots
+
+```bash
+curl -s http://127.0.0.1:8766/ui-prompt/<eventId>/screenshot > /tmp/probui.b64
+# response is a `data:image/jpeg;base64,...` data URL, decode it.
 ```
 
 ## 5. Developer usage
 
 1. The floating button `◉ probe UI` appears at the bottom right.
 2. Click the button **or** press **Alt + U** → targeting mode.
-3. Each hovered element is outlined in blue.
-4. Click an element → popup with the CSS selector and a textarea.
-5. **(Opt-in)** check *Attach a screenshot*: on the next send, a PNG of the element is captured (via html2canvas loaded dynamically) and attached. Checkbox state is persisted in localStorage.
+3. Each hovered element is outlined in blue. On a touch screen there is no hover: tap the element.
+4. Click (or tap) an element → popup with the CSS selector, the component and source file under the dev server, and a textarea.
+5. **(Opt-in)** check *Attach a screenshot*: on the next send, a compressed JPEG of the element is captured (via html2canvas, loaded on first use) and attached. Checkbox state is persisted in localStorage.
 6. **(Nav)** arrows ↑/↓ at the top of the popup to go to the parent or first child before sending — the outline follows.
 7. **(History)** *Recent prompts* dropdown with the last 10 sent prompts (localStorage), replay any with one click.
 8. Type the prompt, press **Cmd/Ctrl + Enter** to send.
-9. The popup shows `sending…` then `sent, Claude listening…`, then updates live on every status Claude pushes: `in_progress` / `editing · src/X.tsx` / `✓ done` / `✗ error`.
-10. **Esc** at any time to leave the popup, or click *close*.
+9. The popup shows `sending…` then `sent — cancel to undo` for 4 s (the prompt has not reached Claude yet: *cancel* takes it back), then closes.
+10. **≡ history** lists the prompts and updates live on every status Claude pushes: `in_progress` / `editing` + file / `done` / `error`. A **question** from Claude shows there with an answer box; a `done` entry with a commit has a **revert** button, which sends Claude a new prompt asking to undo that commit.
+11. **Esc** at any time to leave the popup, or click *close*.
 
 ### Two modes: code and todo
 
 The `◇ code` / `☑ todo · N` button opens the mode panel (the popup also has the switch).
 
 - **code** (default): each prompt goes to Claude as soon as it is sent, as described above.
-- **todo**: *add to list* (or Cmd/Ctrl + Enter) stores the element and the note in a to-do list, and the probe stays on for the next element. The list survives a reload (localStorage). *send list* sends one prompt per item, in order. With **Send the whole list as one block** checked, the items go out as a single prompt (each item with its selector, page if different, and a short HTML excerpt). A block over the bridge's 4000-character limit drops the excerpts, then is refused rather than truncated. Items already sent leave the list, so a retry after an error never sends one twice. To-do items carry no screenshot.
+- **todo**: *add to list* (or Cmd/Ctrl + Enter) stores the element and the note in a to-do list, and the probe stays on for the next element. The list survives a reload (localStorage). *send list* sends one prompt per item, in order. With **Send the whole list as one block** checked, the items go out as a single event carrying structured `items` (§4.3), 50 per block; the rest stays in the list for the next send. Items already sent leave the list, so a retry after an error never sends one twice.
+- **Screenshots in todo mode**: with *Attach a screenshot* ticked, the capture is taken when the item is added (the element may be gone later) and shown as a thumbnail in the list. Captures live in memory only: after a page reload the list is still there, without them. One request carries about 2 MB of captures; in a block, the items over that budget go without theirs and the panel names them.
+- **Cancel a list send**: for 4 s after *send list*, a *cancel all* button cancels every prompt of that send. Only the items the bridge confirms it had not dispatched yet go back to the list; the panel says how many had already reached Claude.
 
 ## 6. Bridge HTTP API
 
 | Verb | Path | Role |
 |---|---|---|
-| `POST` | `/ui-prompt` | Create an event. Returns `201 {eventId}`. Payload accepts `prompt, selector, url, excerpt, viewport, screenshot` (optional). |
-| `POST` | `/ui-prompt/<id>/status` | Push `{status, message?, filePath?}`. Fanned out to SSE subscribers. `204`. |
-| `GET` | `/ui-prompt/<id>/events` | SSE: status stream for this event. First line = current state. |
-| `GET` | `/ui-prompt/<id>` | Current state JSON (simple polling). |
-| `GET` | `/ui-prompt/<id>/screenshot` | Returns the attached PNG as a data URL in `text/plain`. 404 if no capture. |
+| `POST` | `/ui-prompt` | Create an event. Returns `201 {eventId}`. Payload: `prompt` (required), `author, selector, url, excerpt, viewport, screenshot, context, source, items` (optional). Emitted on stdout 4 s later. |
+| `POST` | `/ui-prompt/<id>/status` | Push `{status, message?, filePath?, commit?}`. Fanned out to SSE subscribers. `204`. |
+| `POST` | `/ui-prompt/<id>/reply` | The author answers a question: `{reply}` (4000 chars). `200 {eventId, replies}`; `409` when the status is not `question`; `400` when empty. Emits `[ui-prompt-reply]`. |
+| `POST` | `/ui-prompt/<id>/cancel` | Cancel. `200 {eventId, canceled: true, inGrace}`: `inGrace` true means the prompt never reached stdout; false means `[ui-prompt-cancel]` was emitted. (Before v2: `204`, no body.) |
+| `GET` | `/ui-prompts` | All events in memory, most recent first, as summaries (below). |
+| `GET` | `/ui-prompts/events` | SSE: one `data:` message per change of any event (create, dispatch, status, reply, cancel), carrying the event summary. Starts with a `: connected` comment; a `: ping` comment every 15 s. |
+| `GET` | `/ui-prompt/<id>/events` | SSE: status stream for this event. First message = current state. |
+| `GET` | `/ui-prompt/<id>` | The event summary (simple polling). |
+| `GET` | `/ui-prompt/<id>/screenshot` | The attached image as a data URL in `text/plain`; `?item=<i>` for the capture of item `i` of a block. 404 if none. |
 
-Limits enforced by the bridge:
+Event summary (lists, streams, single event) — no excerpt, no image:
+
+```
+{eventId, t, author, prompt, selector, url, status, message, filePath, commit,
+ hasScreenshot, emitted, context, source,
+ items: [{note, selector, url, source, hasScreenshot}] | null,
+ replies: [{t, question, reply}]}
+```
+
+Limits enforced by the bridge (longer values are cut, invalid ones dropped):
 
 | Field | Limit |
 |---|---|
-| `prompt` | 4000 chars |
-| `selector` | 500 chars |
-| `url` | 500 chars |
+| `prompt`, item `note`, `reply` | 4000 chars |
+| `selector`, `url`, `filePath`, `context.path` | 500 chars |
 | `excerpt` | 2000 chars |
-| `screenshot` (base64) | 3 MiB |
+| `context.title` | 200 chars |
+| `source.file` / `source.component` | 300 / 100 chars |
+| `commit` | must match `^[0-9a-f]{7,40}$`, dropped otherwise |
+| `items` | 50 per event |
+| screenshots of one event (its own + its items') | 3 MiB of data URL in total; one that does not fit is dropped, the item stays |
 | HTTP body total | 4 MiB |
+| replies kept per event | 20 |
 | Events kept in memory | 100 (FIFO) |
 
-Format emitted on stdout (no screenshot, bool `hasScreenshot` instead):
+Format emitted on stdout (never an image: `hasScreenshot` instead; `context`, `source` and `items` only when the client sent them):
 
 ```
-[ui-prompt] {"eventId":"a7b3…","t":"2026-11-24T15:42:10.123Z","prompt":"increase the spacing","selector":"main > section.card > h2:nth-of-type(1)","url":"http://localhost:5173/day/3","excerpt":"<h2 class=\"text-xl\">Today's mission</h2>","viewport":{"w":1440,"h":900},"hasScreenshot":true}
+[ui-prompt] {"eventId":"a7b3…","t":"2026-11-24T15:42:10.123Z","author":"alice","prompt":"increase the spacing","selector":"main > section.card > h2:nth-of-type(1)","url":"http://localhost:5173/day/3","excerpt":"<h2 class=\"text-xl\">Today's mission</h2>","viewport":{"w":1440,"h":900},"hasScreenshot":true,"context":{"theme":"dark","lang":"en","viewport":{"w":1440,"h":900},"title":"Day 3","path":"/day/3"},"source":{"component":"MissionCard","file":"src/components/MissionCard.tsx","line":42}}
+[ui-prompt] {"eventId":"c1d2…","t":"…","author":"alice","prompt":"To-do list (2 items). Handle every item; …","selector":"to-do list (2 items)","url":"…","excerpt":"","viewport":{"w":1440,"h":900},"hasScreenshot":false,"context":{…},"items":[{"note":"larger","selector":"#title","url":"…","excerpt":"<h1 id=\"title\">…</h1>","source":{…},"hasScreenshot":true},{"note":"less padding","selector":"main > section.card","url":"…","excerpt":"…","source":null,"hasScreenshot":false}]}
+[ui-prompt-reply] {"eventId":"a7b3…","t":"…","author":"alice","reply":"desktop only"}
+[ui-prompt-cancel] {"eventId":"a7b3…","t":"…"}
 ```
 
 ## 7. Configuration and customization
 
 ### Bridge URL on the front
 
-Set `VITE_UI_BRIDGE_URL` in a `.env.local` (or as a Docker build arg). Default: `http://127.0.0.1:8766`. The path is appended automatically; the final URL will be `<base>/ui-prompt`.
+Set `VITE_UI_BRIDGE_URL` in a `.env.local` (or as a Docker build arg), or pass `endpointBase` in loopback mode. Default: `http://127.0.0.1:8766`. The path is appended automatically; the final URL will be `<base>/ui-prompt`.
 
-### Bridge port on the back
+### Bridge environment variables
 
-`UI_BRIDGE_PORT=9000 node ui-bridge.mjs`.
+| Variable | Default | Role |
+|---|---|---|
+| `UI_BRIDGE_PORT` | `8766` | Listening port. |
+| `UI_BRIDGE_HOST` | `127.0.0.1` | Listening address. Anything other than `127.0.0.1`, `::1` or `localhost` **refuses to start without `UI_BRIDGE_TOKEN`** (exit code 2). |
+| `UI_BRIDGE_TOKEN` | empty | When set, every request must carry `Authorization: Bearer <token>` (401 otherwise; compared in constant time). |
+| `UI_BRIDGE_ORIGINS` | unset | Unset: the CORS allowlist is the built-in dev list — Vite (5173/5174/5175), Vite preview (4173), CRA / Next (3000), VS Code Live Server (5500), generic container (8080), each as `localhost` and `127.0.0.1`. Set: replaces that list (comma-separated). **Set to empty: CORS closed**, no browser can call the bridge, only a same-host relay (which sends no `Origin`). |
+| `UI_BRIDGE_EXTRA_ORIGINS` | empty | Comma-separated origins added to the list above, whichever it is. |
 
-### Allowed CORS origins
+A relay-only deployment on a shared machine: `UI_BRIDGE_PORT=8767 UI_BRIDGE_ORIGINS= UI_BRIDGE_TOKEN=… node ui-bridge.mjs`.
 
-`ui-bridge.mjs`, constant `ALLOWED_ORIGINS`: the CORS allowlist. Defaults cover common dev ports — Vite (5173/5174/5175), Vite preview (4173), CRA / Next (3000), VS Code Live Server (5500), generic container (8080), with both `localhost` and `127.0.0.1` variants. Add your dev server if it falls outside these defaults.
+### Props of `<UiProbe>`
+
+| Prop | Default | Role |
+|---|---|---|
+| `mode` | `'loopback'` | `'oauth'`: talk to a same-origin backend relay instead of the bridge (§8.2). |
+| `endpointBase` | — | oauth: path of the relay. loopback: bridge URL used when the user set none in ⚙ bridge. |
+| `authorOverride` | — | Replaces the editable author field. |
+| `csrfToken` | reads the `csrftoken` cookie | oauth only: `() => string \| null`, the token sent as `X-CSRFToken` on POST. Pass your own reader when the cookie has another name. |
+| `allowCapture` | `true` | `false` removes every screenshot option; nothing is captured and the capture library is never loaded. |
+| `loadCapture` | html2canvas 1.4.1 from `esm.sh` | `() => Promise<capture>` where `capture(el, opts)` resolves to a canvas (the html2canvas signature). Self-hosted: `npm install --save-exact html2canvas@1.4.1` and pass `loadCapture={() => import('html2canvas').then((m) => m.default)}`. |
 
 ### Styles / colors
 
-Everything is inline-styled in `UiProbe.tsx` to stay independent of the host theming. The main accent colors:
+`UiProbe.tsx` holds no colour and no font: it names `probui-*` classes, styled by `uiProbe.css`, which it imports (`import './uiProbe.css';`). Every colour and font of that stylesheet is a custom property declared once, on `:where(.probui)` (zero specificity, so any host rule overrides it):
 
-- `#6388e3`: brand blue (border, send button, selection outline)
-- `#030d20` / `#edf2ff` / `#92b0fa`: popup background, text, mono
-- `#78d978`: success (`done` status)
-- `#ff4e41`: error
+| Token | Role |
+|---|---|
+| `--probui-accent` / `--probui-on-accent` | borders, primary buttons, selection outline / text on the accent |
+| `--probui-panel` / `--probui-field` / `--probui-chip` | background of panels / of inputs and history entries / of the floating buttons |
+| `--probui-ink` / `--probui-muted` / `--probui-line` | text / secondary text and mono labels / thin borders |
+| `--probui-success` / `--probui-danger` / `--probui-warning` | `done` / `error` and cancel / `question` |
+| `--probui-shadow` | drop shadows |
+| `--probui-font-sans` / `--probui-font-mono` | text / labels, selectors, pills |
 
-To match your design system: search-and-replace those hex values. The mono font is **Kode Mono**; if you don't load it, the `font-family` falls back to the system mono font.
+Two ways to re-theme:
+
+1. Keep the kit's `uiProbe.css` and override tokens from your own stylesheet: `.probui { --probui-accent: rgb(var(--brand)); --probui-font-mono: var(--font-mono); }`.
+2. Ship your own `uiProbe.css` next to `UiProbe.tsx` (same class names, your token values). The kit's tints are derived with `color-mix()` from the tokens, so replacing the token block is enough.
+
+The default values are a dark blue look with the **Lato** and **Kode Mono** fonts; if you don't load them, `font-family` falls back to the system fonts.
 
 ### Built CSS selector
 
@@ -247,18 +360,19 @@ To match your design system: search-and-replace those hex values. The mono font 
 - `probui.recent_prompts.v1`: list of the last 10 prompts.
 - `probui.capture_enabled.v1`: state of the *Attach a screenshot* checkbox.
 - `probui.flow.v1`: current mode, `code` or `todo`.
-- `probui.todos.v1`: the to-do list not sent yet.
+- `probui.todos.v1`: the to-do list not sent yet (never its screenshots).
 - `probui.todo_block.v1`: state of the *Send the whole list as one block* checkbox.
 
 ## 8. Security
 
-- **Loopback by default**: the bridge listens on `127.0.0.1` unless `UI_BRIDGE_HOST=0.0.0.0` is set. In loopback mode, no auth is enforced.
-- **Bearer token when exposed**: once `UI_BRIDGE_TOKEN=<secret>` is set, every endpoint rejects requests without `Authorization: Bearer <secret>` (401). Mandatory the moment the bridge leaves loopback.
+- **Loopback by default**: the bridge listens on `127.0.0.1`. In loopback mode, no auth is enforced.
+- **Bearer token when exposed**: once `UI_BRIDGE_TOKEN=<secret>` is set, every endpoint rejects requests without `Authorization: Bearer <secret>` (401, constant-time comparison). The bridge refuses to start on a non-loopback `UI_BRIDGE_HOST` without it.
 - **Explicit flag in prod**: without `VITE_UI_PROBE=1`, the dynamic import is never loaded.
-- **Strict CORS**: `ALLOWED_ORIGINS` is a closed allowlist. Extra origins can be appended with `UI_BRIDGE_EXTRA_ORIGINS=https://a.com,https://b.com`.
-- **Size limits**: 4 MiB HTTP body, 3 MiB screenshot, 4000 char prompt, 100 events in memory max.
-- **No execution**: the bridge only writes to stdout and relays statuses. Actual execution comes from Claude Code, which asks the user for permission as for any file edit.
-- **Screenshot opt-in**: disabled by default, the user explicitly ticks it. `html2canvas` is loaded only on first opt-in.
+- **Strict CORS**: a closed allowlist; a request from another origin gets no CORS header. `UI_BRIDGE_ORIGINS` replaces or closes it, `UI_BRIDGE_EXTRA_ORIGINS` extends it (§7).
+- **Size limits**: see §6.
+- **No execution**: the bridge only writes to stdout and relays statuses. Actual execution comes from Claude Code, which asks the user for permission as for any file edit. The `commit` Claude reports is validated as a hexadecimal hash by the bridge and again by the overlay before it is put in a revert prompt.
+- **Screenshot opt-in**: disabled by default, the user explicitly ticks it; the capture library is loaded only on first use. A capture can carry whatever the page shows: a host whose pages show other people's data should pass `allowCapture={false}`.
+- **Source file names**: `source` is read from React's development build only; a production build sends none.
 
 **Do not ship `VITE_UI_PROBE=1` to real production** — it's a dev tool. The flag is fine on an internal staging.
 
@@ -326,43 +440,50 @@ fetch('/api/me/ui-probe', { credentials: 'same-origin' })
   });
 ```
 
-Three props :
+Props (full list in §7) :
 - **`mode="oauth"`** switches `fetch` to `credentials: 'same-origin'` and hides the `⚙ bridge` button and the bridge-URL / token inputs. Nothing is user-configurable.
-- **`endpointBase`** is the relative path your backend exposes. probui will POST to `${endpointBase}/ui-prompt`, GET `${endpointBase}/ui-prompts`, POST `${endpointBase}/ui-prompt/<id>/cancel`.
+- **`endpointBase`** is the relative path your backend exposes. probui will POST to `${endpointBase}/ui-prompt`, GET `${endpointBase}/ui-prompts` and `${endpointBase}/ui-prompts/events`, POST `${endpointBase}/ui-prompt/<id>/cancel` and `${endpointBase}/ui-prompt/<id>/reply`.
 - **`authorOverride`** replaces the manually-editable author field (the backend is the actual source of truth ; this is just for the display in the history panel).
 
-**Backend contract** — three endpoints forward to the loopback bridge after the session check :
+**Backend contract** — five endpoints forward to the loopback bridge after the session check :
 
-| probui path | relay target |
-|---|---|
-| `POST ${endpointBase}/ui-prompt` | `POST http://127.0.0.1:8766/ui-prompt` (with `author` overwritten from the session) |
-| `POST ${endpointBase}/ui-prompt/<id>/cancel` | `POST http://127.0.0.1:8766/ui-prompt/<id>/cancel` |
-| `GET  ${endpointBase}/ui-prompts` | `GET  http://127.0.0.1:8766/ui-prompts` |
+| probui path | relay target | the relay must |
+|---|---|---|
+| `POST ${endpointBase}/ui-prompt` | `POST /ui-prompt` | overwrite `author` from the session; accept a body of about 2.5 MB (screenshots) |
+| `GET  ${endpointBase}/ui-prompts` | `GET /ui-prompts` | keep only the events whose `author` is the requester |
+| `GET  ${endpointBase}/ui-prompts/events` | `GET /ui-prompts/events` (SSE) | stream without buffering (`Content-Type: text/event-stream`, `Cache-Control: no-cache`, `X-Accel-Buffering: no`), forwarding only the messages whose `author` is the requester, and the comments |
+| `POST ${endpointBase}/ui-prompt/<id>/cancel` | `POST /ui-prompt/<id>/cancel` | first `GET /ui-prompt/<id>` and refuse (403) unless its `author` is the requester; pass the JSON answer through (`inGrace`) |
+| `POST ${endpointBase}/ui-prompt/<id>/reply` | `POST /ui-prompt/<id>/reply` | same ownership check; CSRF enforced |
+
+The stream route is optional: when it answers anything but a `text/event-stream` 200, the overlay polls `ui-prompts` every 2 s instead. The ownership checks are not: the bridge is shared by every allowed user, and without them one of them cancels, or answers in the name of, another's prompt.
 
 Add a **whitelist check** before forwarding : OAuth auth proves who the user is, but it doesn't say they should see dev tools. Keep a small list of user identifiers in config (env var or secrets), reject outside of it with 403 (and have `/api/me/ui-probe` answer `{allowed: false}` rather than 403 so the overlay silently doesn't mount — no console noise for non-dev users).
 
-**CSRF** : probui reads a `csrftoken` cookie and sends it as `X-CSRFToken` on POST requests. Harmless if your backend doesn't check CSRF ; Django-friendly if it does.
+**CSRF** : by default probui reads a `csrftoken` cookie and sends it as `X-CSRFToken` on POST requests. A backend whose cookie has another name passes its own reader: `<UiProbe csrfToken={() => readMyCsrfCookie()} … />`. Harmless if your backend doesn't check CSRF.
 
 ## 9. Known limitations
 
 - **One bridge at a time** per port (8766 by default). Use `UI_BRIDGE_PORT` + `VITE_UI_BRIDGE_URL` to test two projects in parallel.
 - **One Monitor listens at a time on stdout**: if two Claude Code sessions attach Monitors to the same bridge, the first receives `[ui-prompt]` events, the second nothing. Status POSTs are shared via SSE, though.
-- **No auth**: loopback is fine on a personal dev machine, not for a dev server exposed on a LAN. If you need to share the bridge, put a reverse proxy with auth in front.
+- **No auth in loopback**: fine on a personal dev machine. To share the bridge, set `UI_BRIDGE_TOKEN` (§8.1) or put it behind a backend relay (§8.2).
 - **Volatile in-memory events**: a bridge restart wipes `EVENTS`. Max 100 kept, FIFO. No persistent replay.
-- **html2canvas has blind spots**: `@font-face` without CORS, some cross-origin `background-image`, complex SVG filters. The PNG is a useful "sketch", not a pixel-perfect capture.
+- **html2canvas has blind spots**: `@font-face` without CORS, some cross-origin `background-image`, complex SVG filters, modern colour functions. The JPEG (quality 0.7, longest side 1600 px at most) is a useful "sketch", not a pixel-perfect capture.
 - **Approximate selector**: `buildSelector` does its best with `nth-of-type` + a semantic class, 8 levels deep max. Shadow DOMs aren't traversed. The ↑/↓ arrows let you fix after the fact.
-- **SSE without explicit retry**: the browser retries the EventSource in the background. If the bridge restarts, prior events are lost but the connection recovers on its own.
+- **Live history falls back to polling**: if the event stream cannot be opened or breaks, the history panel polls every 2 s until it is reopened.
+- **Questions are seen in the history panel only**: the popup closes 4 s after a send, so a question Claude asks later shows when the author opens the history.
+- **`source` needs React 18 under a dev server**: it is read from the debug information React 18's development build keeps on its fibers; React 19 no longer records it, and a production build never does.
 
 ## 10. Kit files
 
 | File | Role |
 |---|---|
-| `UiProbe.tsx` | React component — overlay, targeting mode, popup, SSE, capture, memory |
-| `ui-bridge.mjs` | Loopback HTTP server — stdout NDJSON + status + SSE + screenshot |
+| `UiProbe.tsx` | React component — overlay, targeting mode, popup, panels, capture, memory |
+| `uiProbe.css` | Its look: `probui-*` classes over `--probui-*` tokens (§7) |
+| `ui-bridge.mjs` | Loopback HTTP server — stdout NDJSON + status + reply + SSE + screenshot |
 | `README.md` | This file |
 | `LICENSE` | MIT license (see §11) |
 
-No npm dependencies. Two copy-pastes + an env flag + a `Monitor({…})` + a return `curl` = kit up and running.
+No npm dependencies. Three copy-pastes + an env flag + a `Monitor({…})` + a return `curl` = kit up and running.
 
 ## 11. License
 

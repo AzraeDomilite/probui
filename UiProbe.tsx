@@ -43,7 +43,7 @@ function bridgeFetch(
 }
 
 // Django's default CSRF cookie. A host with another cookie name or another
-// scheme passes its own reader as the `csrfToken` prop.
+// scheme gives its own reader as the `csrfToken` prop.
 function cookieCsrfToken(): string | null {
   try {
     const match = document.cookie.match(/(?:^|;\s*)csrftoken=([^;]+)/);
@@ -100,7 +100,7 @@ export interface UiProbeProps {
   // false removes every screenshot option (nothing is captured, nothing loaded).
   allowCapture?: boolean;
   // Loads the capture library on first use. Default: html2canvas from a CDN;
-  // a host that serves its own assets passes
+  // a host that serves its own assets gives
   // `() => import('html2canvas').then((m) => m.default)`.
   loadCapture?: () => Promise<CaptureFn>;
 }
@@ -247,7 +247,7 @@ interface HistoryReply {
   reply: string;
 }
 
-// Fields after `emitted` are absent from the answers of an older bridge.
+// Fields after `emitted` are missing from the answers of an older bridge.
 interface HistoryEvent {
   eventId: string;
   t: string;
@@ -328,7 +328,7 @@ function htmlExcerpt(el: Element): string {
   return html.length <= 1500 ? html : html.slice(0, 1500) + '…';
 }
 
-// What React's development build records on a fiber. Absent from a production build.
+// What React's development build records on a fiber. Not in a production build.
 interface DebugFiber {
   type?: unknown;
   return?: DebugFiber | null;

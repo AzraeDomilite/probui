@@ -71,7 +71,7 @@ const ALLOWED_ORIGINS = new Set([
 const EVENTS = new Map();
 const MAX_EVENTS = 100;
 const BODY_LIMIT = 4 * 1024 * 1024;
-// Total for one event: its own screenshot plus those of its items.
+// Total for one event: its own screenshot and those of its items.
 const SCREENSHOT_LIMIT = 3 * 1024 * 1024;
 const MAX_ITEMS = 50;
 const MAX_REPLIES = 20;
@@ -196,8 +196,8 @@ function publish(evt) {
 }
 
 function emitNew(evt) {
-  // Images never go to stdout (would flood the Claude chat). We expose a bool
-  // instead, and Claude can fetch them via GET /ui-prompt/<id>/screenshot.
+  // The screenshot never goes to stdout (would flood the Claude chat). We expose
+  // a bool instead, and Claude can fetch the image via GET /ui-prompt/<id>/screenshot.
   evt.emitted = true;
   // Flip the stored status from 'pending' to 'dispatched' so the history panel
   // can tell apart "waiting on the grace window" from "handed off to Claude".
