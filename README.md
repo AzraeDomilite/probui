@@ -30,7 +30,7 @@ This repo is also a Claude Code plugin. Its skill copies the kit into your proje
 /plugin install probui --marketplace AzraeDomilite/probui
 ```
 
-On Claude Code versions older than 2.1.275, run `/plugin marketplace add AzraeDomilite/probui` first, then `/plugin install probui@probui`. After that, ask Claude to add probui to your project.
+On Claude Code versions older than 2.1.275, run `/plugin marketplace add AzraeDomilite/probui` first, then `/plugin install probui@probui`. After that, ask Claude to add probui to your project. Once the bridge runs, the skill answers each request, makes one local commit per change and never pushes.
 
 ## Manual setup
 
@@ -107,7 +107,7 @@ Colors and fonts are `--probui-*` custom properties, so you can restyle the over
 
 ## Security
 
-By default the bridge only listens on loopback, with no auth. It won't start on any other address unless `UI_BRIDGE_TOKEN` is set. It doesn't run anything itself: it prints to stdout and passes statuses along. Edits go through Claude Code, under whatever permissions you've given it.
+By default the bridge only listens on loopback, with no auth. It won't start on any other address unless `UI_BRIDGE_TOKEN` is set. It doesn't run anything itself: it prints to stdout and passes statuses along. Edits go through Claude Code, under whatever permissions you've given it. A browser page from an origin outside the CORS list gets a 403, so a site you happen to visit can't send Claude a request, and without a token the bridge also refuses Host headers other than loopback, which stops DNS rebinding.
 
 Keep `VITE_UI_PROBE=1` out of production builds. A screenshot holds whatever is on the screen, so don't pass `loadCapture` on pages that show other people's data.
 
@@ -121,7 +121,7 @@ For a team sending requests to one session, you can share a token or put the bri
 - The component and source line come from React 18's dev build. React 19 and production builds don't record them.
 - html2canvas makes a rough JPEG. It misses fonts served without CORS, some cross-origin images and SVG filters.
 
-The full list, and notes for upgrading from v1, are in [docs/reference.md](docs/reference.md).
+The full list, and notes for upgrading from v1 and 2.0, are in [docs/reference.md](docs/reference.md).
 
 ## License
 
