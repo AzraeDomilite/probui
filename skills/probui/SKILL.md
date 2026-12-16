@@ -1,6 +1,6 @@
 ---
 name: probui
-description: Install probui in a React + Vite project and serve the UI requests it sends to this Claude Code session. probui is a dev overlay where someone clicks an element of the running app, types what should change, and the session edits the code and reports progress back to the page. Use this skill whenever the user wants to add probui, a UI probe, or a click-to-edit overlay to a project, wants to start or restart the ui-bridge, or whenever a line starting with [ui-prompt], [ui-prompt-open], [ui-prompt-reply] or [ui-prompt-cancel] shows up in a Monitor notification, or when a Monitor named "probui requests" expires or reports that the bridge stopped answering, even if probui isn't named.
+description: Install probui in a React + Vite project and serve the UI requests it sends to this Claude Code session. probui is a dev overlay where someone clicks an element of the running app, types what should change, and the session edits the code and reports progress back to the page. Use this skill whenever the user wants to add probui, a UI probe, or a click-to-edit overlay to a project, wants to update the probui already in a project, wants to start or restart the ui-bridge, or whenever a line starting with [ui-prompt], [ui-prompt-open], [ui-prompt-reply] or [ui-prompt-cancel] shows up in a Monitor notification, or when a Monitor named "probui requests" expires or reports that the bridge stopped answering, even if probui isn't named.
 ---
 
 # probui
@@ -43,6 +43,18 @@ If the root can't be found (the skill was copied on its own), the files are at `
 5. Leave screenshots off unless the user asks for them. They need `npm install --save-exact html2canvas@1.4.1` and `<UiProbe loadCapture={() => import('html2canvas').then((m) => m.default)} />`. A capture contains whatever is on screen, so mention that before enabling it on pages showing other people's data.
 6. Make sure nothing broke: run the project's type check or `npm run build`. The production bundle should contain no `probui` code; check with `grep -l probui dist/assets/*.js`, which should print nothing.
 7. Start the bridge as described in the next section and tell the user to run the dev server, then press <kbd>Alt</kbd>+<kbd>U</kbd> or click `◉ probe UI` in the bottom right corner.
+
+## Updating the kit in a project
+
+1. Find the project's copies: `find . -name node_modules -prune -o \( -name UiProbe.tsx -o -name uiProbe.css -o -name ui-bridge.mjs \) -print`.
+2. Compare each one with the file of the same name in `<root>` (`cmp -s`). If all three match, the project is up to date: say so and stop.
+3. The kit is meant to stay unchanged, so a difference normally means an older version. Look at `git diff --no-index <project file> <root file>` anyway: if the project's copy has uncommitted changes, or edits that only make sense in this project, ask before overwriting, since those belong in CSS tokens, props or environment variables.
+4. Read the "Upgrading from" sections of `<root>/docs/reference.md` for the versions in between and apply what they ask. For example, since 2.1 the bridge answers 403 to an origin outside its CORS list, so an app on an unusual port needs `UI_BRIDGE_EXTRA_ORIGINS`.
+5. Copy the files over, then run the build check of step 6 above.
+6. If `ui-bridge.mjs` changed, the running bridge still runs the old code. Restarting it drops the requests it holds in memory, so wait until none is in progress, then run `probui.mjs stop` and start the `watch` Monitor again.
+7. Commit the update on its own, as in step 7 of answering a request, and tell the user to reload the page.
+
+The comparison is only as recent as the plugin, whose version is in `<root>/.claude-plugin/plugin.json`. If the user expects a newer probui than that, ask them to run `/plugin marketplace update probui`, then `/reload-plugins`, before you start.
 
 ## Running the bridge
 
