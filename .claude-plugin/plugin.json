@@ -1,0 +1,12 @@
+{
+  "name": "probui",
+  "version": "2.1.0",
+  "description": "Click an element of your React app, say what should change, and the Claude Code session makes the edit and reports back in the page. Installs the overlay and runs the bridge.",
+  "author": {
+    "name": "AzraeDomilite"
+  },
+  "homepage": "https://github.com/AzraeDomilite/probui",
+  "repository": "https://github.com/AzraeDomilite/probui",
+  "license": "MIT",
+  "keywords": ["react", "vite", "ui", "overlay", "frontend"]
+}

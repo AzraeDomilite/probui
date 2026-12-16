@@ -1,24 +1,36 @@
 /*
  * probui kit stylesheet. Every colour and font of the overlay is a --probui-*
  * token declared in the block below; the rules after it use tokens only.
+ * The default theme is neutral grey and follows the page: its data-theme
+ * attribute when it has one, the system's light or dark mode otherwise.
  * To re-theme: override the tokens from the host stylesheet (the block has no
  * specificity), or ship another uiProbe.css next to UiProbe.tsx.
  */
 :where(.probui) {
-  --probui-accent: #6388e3;
-  --probui-on-accent: #030d20;
-  --probui-panel: rgba(3, 13, 32, 0.95);
-  --probui-field: rgba(3, 13, 32, 0.8);
-  --probui-chip: rgba(10, 30, 65, 0.8);
-  --probui-ink: #edf2ff;
-  --probui-muted: #92b0fa;
-  --probui-line: rgba(146, 176, 250, 0.3);
-  --probui-success: #78d978;
-  --probui-danger: #ff4e41;
-  --probui-warning: #f5b942;
-  --probui-shadow: rgba(0, 0, 0, 0.5);
-  --probui-font-sans: Lato, system-ui, sans-serif;
-  --probui-font-mono: "Kode Mono", ui-monospace, monospace;
+  color-scheme: light dark;
+  --probui-accent: light-dark(#2563eb, #60a5fa);
+  --probui-on-accent: light-dark(#ffffff, #09090b);
+  --probui-panel: light-dark(rgba(255, 255, 255, 0.96), rgba(24, 24, 27, 0.96));
+  --probui-field: light-dark(#f4f4f5, #27272a);
+  --probui-chip: light-dark(rgba(255, 255, 255, 0.92), rgba(39, 39, 42, 0.92));
+  --probui-ink: light-dark(#18181b, #f4f4f5);
+  --probui-muted: light-dark(#71717a, #a1a1aa);
+  --probui-line: light-dark(rgba(24, 24, 27, 0.14), rgba(244, 244, 245, 0.16));
+  --probui-success: light-dark(#15803d, #4ade80);
+  --probui-danger: light-dark(#dc2626, #f87171);
+  --probui-warning: light-dark(#b45309, #fbbf24);
+  --probui-shadow: light-dark(rgba(0, 0, 0, 0.14), rgba(0, 0, 0, 0.5));
+  --probui-font-sans: system-ui, -apple-system, "Segoe UI", sans-serif;
+  --probui-font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+
+/* A page that picks its own theme wins over the system setting. */
+:where([data-theme='light']) :where(.probui) {
+  color-scheme: light;
+}
+
+:where([data-theme='dark']) :where(.probui) {
+  color-scheme: dark;
 }
 
 .probui,
@@ -97,7 +109,7 @@
   overflow: auto;
   padding: 14px;
   border-radius: 8px;
-  border: 1px solid var(--probui-accent);
+  border: 1px solid var(--probui-line);
   background: var(--probui-panel);
   color: var(--probui-ink);
   font-family: var(--probui-font-sans);

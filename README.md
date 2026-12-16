@@ -2,13 +2,13 @@
 
 Point at something in your React app, say what you want changed, and the Claude Code session in your terminal makes the edit. You follow along in the page: the file it's working on, then the commit once it's done.
 
-![The probui popup open on a card title, showing the selector, the component and source line, and a note ready to send](docs/screenshots/popup.png)
+![The probui popup open on a card title in a light page, showing the selector, the component and source line, and a note ready to send](docs/screenshots/popup-light.png)
 
 It's three files you copy into your project: a React overlay (`UiProbe.tsx`), its stylesheet, and `ui-bridge.mjs`, a small Node server with no dependencies. MIT licensed.
 
 ## How it works
 
-You click an element and write a note. The overlay sends it to the bridge on `127.0.0.1:8766` with the element's CSS selector, a bit of its HTML and, under the Vite dev server, the component and the `file:line` that rendered it. The bridge waits 4 seconds in case you cancel, then prints the request on stdout as one JSON line:
+You click an element and write a note. The overlay sends it to the bridge on `127.0.0.1:8766` with the element's CSS selector, a bit of its HTML and, under the Vite dev server, the component and the `file:line` that rendered it. The bridge prints the request on stdout right away, as one JSON line:
 
 ```
 [ui-prompt] {"eventId":"a7b3…","author":"alice","prompt":"Bigger title, and a bit less space under it","selector":"#root > div.page > main > …","source":{"component":"ReleaseCard","file":"src/App.tsx","line":33},…}
@@ -22,7 +22,17 @@ Claude Code runs the bridge under its `Monitor` tool, so each line shows up in t
 - Node 18 or later
 - Claude Code, with the `Monitor` and `Bash` tools
 
-## Setup
+## Install with the Claude Code plugin
+
+This repo is also a Claude Code plugin. Its skill copies the kit into your project, starts the bridge and answers the requests, so you can skip the manual setup below.
+
+```
+/plugin install probui --marketplace AzraeDomilite/probui
+```
+
+On Claude Code versions older than 2.1.275, run `/plugin marketplace add AzraeDomilite/probui` first, then `/plugin install probui@probui`. After that, ask Claude to add probui to your project.
+
+## Manual setup
 
 Copy the kit into your project. Any paths will do as long as the stylesheet sits next to the component. Leave `UiProbe.tsx` and `ui-bridge.mjs` unchanged so an update is a plain copy: what differs from one project to the next goes in the stylesheet, the props and the environment variables.
 
@@ -55,17 +65,21 @@ Monitor({
 })
 ```
 
+Monitor stops after 30 minutes, and the bridge with it, along with the requests it was holding. Start it again when that happens. The plugin's skill gets around this by running the bridge in the background.
+
 Claude also needs to know how to answer. Give the session [docs/reference.md](docs/reference.md), by copying it into your project or pasting it in the chat. It tells Claude what to send back and how to ask you a question.
 
 Then run `npm run dev`, press <kbd>Alt</kbd>+<kbd>U</kbd> or click `◉ probe UI` in the bottom right corner, and pick something.
 
 ## Using it
 
-Hovering outlines what you're about to pick, and a click opens the popup. If the click landed too deep or too shallow, the ↑ and ↓ buttons move the selection to the parent or the first child. Send your note with <kbd>Cmd</kbd>/<kbd>Ctrl</kbd>+<kbd>Enter</kbd>. For the next 4 seconds you can still take it back.
+Hovering outlines what you're about to pick, and a click opens the popup. If the click landed too deep or too shallow, the ↑ and ↓ buttons move the selection to the parent or the first child. Send your note with <kbd>Cmd</kbd>/<kbd>Ctrl</kbd>+<kbd>Enter</kbd>. The popup closes and the history panel opens on your request.
 
-The history panel lists what you've sent and updates while Claude works. When Claude needs a decision, the question appears there with a reply box. A finished change that came with a commit gets a revert button, which sends Claude a new request to undo that commit.
+The history panel lists what you've sent and updates while Claude works. Your requests that are still running have a cancel button, so a send is never final. When Claude needs a decision, the question appears there with a reply box. A finished change that came with a commit gets a revert button, which sends Claude a new request to undo that commit.
 
-![The history panel with one request being edited, one question waiting for an answer, and one done with its commit and a revert button](docs/screenshots/history.png)
+![The history panel in a dark page, with a question waiting for an answer and a cancel button, a request being edited, and one done with its commit and a revert button](docs/screenshots/history-dark.png)
+
+The overlay is neutral grey and follows the page: light or dark from its `data-theme` attribute, or from the system setting when there is none.
 
 In the default code mode, each note goes out as soon as you send it. Switch to todo mode to collect notes on several elements first, then send the list one note at a time or as a single block. The list survives a reload. [docs/usage.md](docs/usage.md) goes through every button and shortcut.
 

@@ -1,0 +1,15 @@
+{
+  "name": "probui",
+  "description": "probui: edit a React UI by clicking it, with Claude Code doing the edits.",
+  "owner": {
+    "name": "AzraeDomilite"
+  },
+  "plugins": [
+    {
+      "name": "probui",
+      "source": ".",
+      "description": "Click an element of your React app, say what should change, and the Claude Code session makes the edit and reports back in the page.",
+      "version": "2.1.0"
+    }
+  ]
+}

@@ -8,7 +8,7 @@ Clicking or tapping an element opens a popup with its CSS selector, a text box a
 
 ## Sending a prompt
 
-Type what you want and press <kbd>Cmd</kbd>+<kbd>Enter</kbd> (<kbd>Ctrl</kbd>+<kbd>Enter</kbd> outside macOS). The popup shows `sending…`, then `sent — cancel to undo` for 4 seconds. The prompt hasn't reached Claude yet at that point, and cancel takes it back. After that the popup closes. <kbd>Esc</kbd> or the close button gets you out of the popup at any time.
+Type what you want and press <kbd>Cmd</kbd>+<kbd>Enter</kbd> (<kbd>Ctrl</kbd>+<kbd>Enter</kbd> outside macOS). The popup shows `sending…`, then closes, and the history panel opens on your prompt, which Claude already has. To take it back, click *cancel* on its entry. The button stays as long as the prompt is running. Claude drops the request if it hasn't changed anything yet; once a change is committed, *revert* is the way back. <kbd>Esc</kbd> or the close button gets you out of the popup at any time.
 
 The *Recent prompts* menu keeps your last 10 prompts in localStorage. Picking one puts it back in the text box.
 
@@ -32,6 +32,6 @@ In todo mode, *add to list* (or <kbd>Cmd</kbd>/<kbd>Ctrl</kbd>+<kbd>Enter</kbd>)
 
 With *Send the whole list as one block* ticked, the items go out together as a single event that carries them as structured `items` (see [reference.md](reference.md#to-do-lists-sent-as-one-block)), 50 per block. Whatever doesn't fit stays in the list for the next send. Items leave the list once they're sent, so retrying after an error never sends one twice.
 
-For 4 seconds after *send list*, a *cancel all* button cancels every prompt in that send. Only the items the bridge confirms it hadn't passed on yet go back to the list, and the panel tells you how many had already reached Claude.
+After *send list* the history panel opens. Each prompt of the send has its own entry there, with its own *cancel* button.
 
 Screenshots work in todo mode too, on hosts that pass `loadCapture`. With *Attach a screenshot* ticked, the capture is taken when you add the item, since the element may be gone by the time you send, and it shows as a thumbnail in the list. Captures are only kept in memory: after a reload the list is still there, but without them. One request carries about 2 MB of captures. In a block, the items over that budget go without theirs, and the panel names them.

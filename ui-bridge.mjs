@@ -3,19 +3,17 @@
  * ui-bridge: loopback HTTP bridge between the UiProbe overlay and Claude Code.
  *
  * Endpoints:
- *   POST /ui-prompt                  create an event, return 201 {eventId}
- *                                    schedules [ui-prompt] on stdout after a
- *                                    GRACE_MS delay so the client can cancel
+ *   POST /ui-prompt                  create an event, print [ui-prompt] on
+ *                                    stdout at once, return 201 {eventId}
  *   POST /ui-prompt/<id>/status      Claude pushes {status, message?, filePath?, commit?}
  *                                    status "question" + message asks the author
  *   POST /ui-prompt/<id>/reply       the author answers a question: {reply};
  *                                    emits [ui-prompt-reply] on stdout
- *   POST /ui-prompt/<id>/cancel      front cancels; if still inside the grace
- *                                    window, [ui-prompt] is never emitted and
- *                                    Claude never sees the prompt. If already
- *                                    dispatched, [ui-prompt-cancel] is emitted
- *                                    so Claude can bail out. Returns
- *                                    200 {eventId, canceled, inGrace}.
+ *   POST /ui-prompt/<id>/cancel      the author takes a prompt back from the
+ *                                    history: [ui-prompt-cancel] is emitted so
+ *                                    Claude can bail out. Returns
+ *                                    200 {eventId, canceled, inGrace} (inGrace is
+ *                                    always false since prompts go out at once).
  *   GET  /ui-prompts                 list all events in memory (most recent first)
  *                                    without screenshots — used by the history
  *                                    panel of the UiProbe overlay.
@@ -76,10 +74,6 @@ const SCREENSHOT_LIMIT = 3 * 1024 * 1024;
 const MAX_ITEMS = 50;
 const MAX_REPLIES = 20;
 const COMMIT = /^[0-9a-f]{7,40}$/;
-// Must match the popup's grace window (UiProbe.tsx SENT_GRACE_MS). Claude
-// Code does not see the prompt until this delay has elapsed, so a cancel
-// clicked within the window stops the dispatch entirely.
-const GRACE_MS = 4000;
 const HEARTBEAT_MS = 15000;
 
 // Subscribers of GET /ui-prompts/events.
@@ -199,8 +193,6 @@ function emitNew(evt) {
   // The screenshot never goes to stdout (would flood the Claude chat). We expose
   // a bool instead, and Claude can fetch the image via GET /ui-prompt/<id>/screenshot.
   evt.emitted = true;
-  // Flip the stored status from 'pending' to 'dispatched' so the history panel
-  // can tell apart "waiting on the grace window" from "handed off to Claude".
   // Claude's own POST /status pushes (in_progress / editing / done / error)
   // override this value.
   if (evt.status === 'pending') evt.status = 'dispatched';
@@ -302,7 +294,7 @@ async function handleCreate(req, res, origin) {
     selector: text(data.selector, 500),
     url: text(data.url, 500),
     excerpt: text(data.excerpt, 2000),
-    viewport: data.viewport && typeof data.viewport === 'object' ? data.viewport : null,
+    viewport: cleanViewport(data.viewport),
     screenshot: cleanScreenshot(data.screenshot, budget),
     context: cleanContext(data.context),
     source: cleanSource(data.source),
@@ -315,7 +307,6 @@ async function handleCreate(req, res, origin) {
     createdAt: Date.now(),
     subscribers: [],
     emitted: false,
-    dispatchTimer: null,
   };
   if (!evt.prompt) {
     return respondJSON(res, 400, { error: 'empty prompt' }, origin);
@@ -323,7 +314,6 @@ async function handleCreate(req, res, origin) {
   while (EVENTS.size >= MAX_EVENTS) {
     const oldestKey = EVENTS.keys().next().value;
     const ev = EVENTS.get(oldestKey);
-    if (ev.dispatchTimer) clearTimeout(ev.dispatchTimer);
     for (const subscriber of ev.subscribers) {
       try {
         subscriber.end();
@@ -334,13 +324,8 @@ async function handleCreate(req, res, origin) {
     EVENTS.delete(oldestKey);
   }
   EVENTS.set(evt.eventId, evt);
-  // Delay the stdout emission so a cancel clicked within the grace window
-  // prevents Claude Code from ever seeing the prompt.
-  evt.dispatchTimer = setTimeout(() => {
-    evt.dispatchTimer = null;
-    if (evt.status === 'canceled') return;
-    emitNew(evt);
-  }, GRACE_MS);
+  // No waiting period: the author takes a prompt back from the history panel.
+  emitNew(evt);
   publish(evt);
   return respondJSON(res, 201, { eventId: evt.eventId }, origin);
 }
@@ -427,14 +412,8 @@ function handleList(res, origin) {
 }
 
 function handleCancel(evt, res, origin) {
-  // Cancel during the grace window : clear the timer, mark the event as
-  // canceled, and emit nothing on stdout (Claude never saw the prompt).
-  // Cancel after dispatch : the event is already in Claude's hands, emit
-  // [ui-prompt-cancel] so Claude can bail if it hasn't acted yet.
-  if (evt.dispatchTimer) {
-    clearTimeout(evt.dispatchTimer);
-    evt.dispatchTimer = null;
-  }
+  // The event is already in Claude's hands: emit [ui-prompt-cancel] so Claude
+  // can bail if it hasn't acted yet.
   evt.status = 'canceled';
   evt.message = 'canceled by user';
   publish(evt);
@@ -443,14 +422,29 @@ function handleCancel(evt, res, origin) {
       `[ui-prompt-cancel] ${JSON.stringify({ eventId: evt.eventId, t: new Date().toISOString() })}\n`,
     );
   }
-  // inGrace: Claude never saw the prompt, the sender may take it back.
+  // inGrace stays in the answer for older clients; it is true only for an event
+  // that never reached stdout, which no longer happens.
   return respondJSON(res, 200, { eventId: evt.eventId, canceled: true, inGrace: !evt.emitted }, origin);
 }
 
 const regexEvent = /^\/ui-prompt\/([0-9a-f-]{32,36})(?:\/(status|reply|cancel|events|screenshot))?$/;
 
+// Loopback names a client can use for this bridge when it runs without a token.
+const LOOPBACK = new Set(['localhost', '127.0.0.1', '[::1]']);
+
 const server = http.createServer((req, res) => {
   const origin = req.headers.origin;
+  // CORS headers alone don't stop a page from sending a simple POST: refuse any
+  // browser origin outside the allowlist before reading the request.
+  if (origin && !ALLOWED_ORIGINS.has(origin)) {
+    return respondJSON(res, 403, { error: 'origin not allowed' }, origin);
+  }
+  // Without a token the bridge only listens on loopback, so a foreign Host header
+  // means DNS rebinding: a page that re-pointed its own name at 127.0.0.1.
+  const hostname = (req.headers.host || '').replace(/:\d+$/, '');
+  if (!TOKEN && !LOOPBACK.has(hostname)) {
+    return respondJSON(res, 403, { error: 'host not allowed' }, origin);
+  }
   if (req.method === 'OPTIONS') {
     res.writeHead(204, corsHeaders(origin));
     res.end();

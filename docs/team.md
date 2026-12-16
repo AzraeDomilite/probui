@@ -6,9 +6,9 @@ By default the bridge listens on `127.0.0.1` and asks for no auth.
 
 Once `UI_BRIDGE_TOKEN=<secret>` is set, every endpoint answers 401 to a request without `Authorization: Bearer <secret>`, and the comparison runs in constant time. The bridge won't start on a non-loopback `UI_BRIDGE_HOST` without a token.
 
-CORS works from a closed allowlist, and a request from any other origin gets no CORS header. `UI_BRIDGE_ORIGINS` replaces or closes that list, and `UI_BRIDGE_EXTRA_ORIGINS` adds to it (see [configuration.md](configuration.md#bridge-environment-variables)). The size limits are in [reference.md](reference.md#http-api).
+CORS works from a closed allowlist, and a request from any other origin gets a 403 without being processed, so a page you happen to visit can't send Claude a request. `UI_BRIDGE_ORIGINS` replaces or closes that list, and `UI_BRIDGE_EXTRA_ORIGINS` adds to it (see [configuration.md](configuration.md#bridge-environment-variables)). The size limits are in [reference.md](reference.md#http-api).
 
-The bridge doesn't execute anything. It writes to stdout and relays statuses, and the edits are made by Claude Code, which asks for permission as it would for any file edit. The bridge checks that the `commit` Claude reports is a hex hash, and the overlay checks it again before putting it in a revert prompt.
+The bridge doesn't execute anything. It writes to stdout and relays statuses, and the edits are made by Claude Code under the session's permission mode. A session that serves requests usually accepts edits without asking, so the allowlist and the token are what decide who can send it work. The bridge checks that the `commit` Claude reports is a hex hash, and the overlay checks it again before putting it in a revert prompt.
 
 The kit contains no capture library and no CDN address. Screenshots only exist when the host passes `loadCapture`, and even then they stay off until the user ticks the box. A capture holds whatever the page shows, so a host whose pages show other people's data shouldn't pass the prop.
 
@@ -90,7 +90,7 @@ The backend needs five routes. Each checks the session, then forwards to the loo
 | `POST ${endpointBase}/ui-prompt` | `POST /ui-prompt` | overwrite `author` from the session; accept a body of about 2.5 MB (screenshots) |
 | `GET  ${endpointBase}/ui-prompts` | `GET /ui-prompts` | keep only the events whose `author` is the requester |
 | `GET  ${endpointBase}/ui-prompts/events` | `GET /ui-prompts/events` (SSE) | stream without buffering (`Content-Type: text/event-stream`, `Cache-Control: no-cache`, `X-Accel-Buffering: no`), forwarding the comments and only the messages whose `author` is the requester |
-| `POST ${endpointBase}/ui-prompt/<id>/cancel` | `POST /ui-prompt/<id>/cancel` | first `GET /ui-prompt/<id>` and refuse (403) unless its `author` is the requester; pass the JSON answer through (`inGrace`) |
+| `POST ${endpointBase}/ui-prompt/<id>/cancel` | `POST /ui-prompt/<id>/cancel` | first `GET /ui-prompt/<id>` and refuse (403) unless its `author` is the requester; pass the JSON answer through |
 | `POST ${endpointBase}/ui-prompt/<id>/reply` | `POST /ui-prompt/<id>/reply` | same ownership check; enforce CSRF |
 
 The stream route is optional. When it answers anything other than a 200 `text/event-stream`, the overlay polls `ui-prompts` every 2 s instead. The ownership checks are required: every allowed user shares the same bridge, and without them one user could cancel someone else's prompt or answer in their name.

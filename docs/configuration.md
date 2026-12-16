@@ -36,7 +36,7 @@ The overlay talks to `http://127.0.0.1:8766` unless you set `VITE_UI_BRIDGE_URL`
 | `UI_BRIDGE_PORT` | `8766` | Port to listen on. |
 | `UI_BRIDGE_HOST` | `127.0.0.1` | Address to listen on. With anything other than `127.0.0.1`, `::1` or `localhost`, the bridge refuses to start unless `UI_BRIDGE_TOKEN` is set (exit code 2). |
 | `UI_BRIDGE_TOKEN` | empty | When set, every request needs `Authorization: Bearer <token>`, or gets a 401. The comparison runs in constant time. |
-| `UI_BRIDGE_ORIGINS` | unset | Left unset, CORS allows the usual dev servers, each as `localhost` and `127.0.0.1`: Vite (5173, 5174, 5175), Vite preview (4173), CRA and Next (3000), VS Code Live Server (5500) and a generic container port (8080). A comma-separated value replaces that list. An empty value closes CORS completely: no browser can call the bridge, only a relay on the same host, which sends no `Origin`. |
+| `UI_BRIDGE_ORIGINS` | unset | Left unset, CORS allows the usual dev servers, each as `localhost` and `127.0.0.1`: Vite (5173, 5174, 5175), Vite preview (4173), CRA and Next (3000), VS Code Live Server (5500) and a generic container port (8080). A comma-separated value replaces that list. An empty value closes CORS completely: no browser can call the bridge, only a relay on the same host, which sends no `Origin`. A browser request from an origin outside the list gets a 403. |
 | `UI_BRIDGE_EXTRA_ORIGINS` | empty | Comma-separated origins added to whichever list is in effect. |
 
 For example, a bridge on a shared machine that only a backend relay may reach: `UI_BRIDGE_PORT=8767 UI_BRIDGE_ORIGINS= UI_BRIDGE_TOKEN=… node ui-bridge.mjs`.
@@ -68,7 +68,7 @@ The simplest way to restyle it is to keep the kit's `uiProbe.css` and override a
 
 You can also ship your own `uiProbe.css` next to `UiProbe.tsx`, with the same class names and your own token values. The lighter and darker shades are derived from the tokens with `color-mix()`, so replacing the token block is enough.
 
-Out of the box it's dark blue, set in Lato and Kode Mono. If your page doesn't load those fonts, it falls back to the system ones.
+Out of the box it's neutral grey with a blue accent, in the system fonts, and it follows the page's theme: `data-theme="light"` or `"dark"` on an ancestor when there is one, the system's light or dark mode otherwise. Each default token is a `light-dark()` pair, which needs Chrome 123, Firefox 120 or Safari 17.5. A token you override with a single colour applies to both modes.
 
 ## How the selector is built
 

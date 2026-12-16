@@ -8,8 +8,8 @@ The bridge prints one line per event on stdout. Every call back to it is plain H
 
 | Line | When | Payload |
 |---|---|---|
-| `[ui-prompt] {…}` | 4 s after a prompt was sent, unless it was canceled in the meantime | `eventId, t, author, prompt, selector, url, excerpt, viewport, hasScreenshot` and, when present, `context`, `source`, `items` |
-| `[ui-prompt-cancel] {"eventId","t"}` | the author canceled a prompt that had already gone out | stop working on it if nothing has changed yet |
+| `[ui-prompt] {…}` | as soon as a prompt is sent | `eventId, t, author, prompt, selector, url, excerpt, viewport, hasScreenshot` and, when present, `context`, `source`, `items` |
+| `[ui-prompt-cancel] {"eventId","t"}` | the author canceled a prompt from the history panel | stop working on it if nothing has changed yet |
 | `[ui-prompt-reply] {"eventId","t","author","reply"}` | the author answered one of your questions ([see below](#asking-the-author-a-question)) | pick the work on `eventId` back up with that answer |
 
 A `[ui-prompt]` line can carry three more fields.
@@ -50,7 +50,7 @@ These are the values the overlay knows about. Anything else is shown as is.
 
 | `status` | Shown as | Meaning |
 |---|---|---|
-| `pending` | waiting | set by the bridge during the 4 s cancel window, before the line reaches stdout |
+| `pending` | waiting | only from bridges older than 2.1, during the 4 s they held a prompt back |
 | `dispatched` | running | set by the bridge when it prints `[ui-prompt]` |
 | `running` | running | set by the bridge when the author answers a question |
 | `question` | the question, with a reply box | you're asking the author something ([see below](#asking-the-author-a-question)) |
@@ -108,12 +108,14 @@ curl -s http://127.0.0.1:8766/ui-prompt/<eventId>/screenshot > /tmp/probui.b64
 
 ## HTTP API
 
+Every endpoint answers 403 to a browser whose `Origin` is outside the allowlist, before reading the request: CORS alone would only hide the answer from such a page, not stop its POST. Without a token, a `Host` header other than `localhost`, `127.0.0.1` or `[::1]` also gets a 403, which stops DNS rebinding. Clients that send no `Origin`, such as a relay or the helper, are not affected.
+
 | Verb | Path | Role |
 |---|---|---|
-| `POST` | `/ui-prompt` | Create an event. Returns `201 {eventId}`. Payload: `prompt` (required), `author, selector, url, excerpt, viewport, screenshot, context, source, items` (optional). Printed on stdout 4 s later. |
+| `POST` | `/ui-prompt` | Create an event. Returns `201 {eventId}`. Payload: `prompt` (required), `author, selector, url, excerpt, viewport, screenshot, context, source, items` (optional). Printed on stdout at once. |
 | `POST` | `/ui-prompt/<id>/status` | Push `{status, message?, filePath?, commit?}`, which goes out to SSE subscribers. `204`. |
 | `POST` | `/ui-prompt/<id>/reply` | The author answers a question: `{reply}` (4000 chars). `200 {eventId, replies}`; `409` when the status is not `question`; `400` when empty. Prints `[ui-prompt-reply]`. |
-| `POST` | `/ui-prompt/<id>/cancel` | Cancel. `200 {eventId, canceled: true, inGrace}`. `inGrace` is true when the prompt never reached stdout, false when `[ui-prompt-cancel]` was printed. (Before v2: `204`, no body.) |
+| `POST` | `/ui-prompt/<id>/cancel` | Cancel. `200 {eventId, canceled: true, inGrace}`. `[ui-prompt-cancel]` is printed every time. `inGrace` is always false since 2.1 and stays for older clients. (Before v2: `204`, no body.) |
 | `GET` | `/ui-prompts` | Every event in memory, newest first, as summaries (format below). |
 | `GET` | `/ui-prompts/events` | SSE: one `data:` message each time any event changes (create, dispatch, status, reply, cancel), carrying its summary. Opens with a `: connected` comment, then sends a `: ping` comment every 15 s. |
 | `GET` | `/ui-prompt/<id>/events` | SSE: the status stream of one event. The first message is its current state. |
@@ -166,12 +168,15 @@ The lines on stdout never contain an image, only `hasScreenshot`. `context`, `so
 - The question badge belongs to the tab that sent the prompt. That tab follows its own prompts until they end, over the event stream or with a poll every 5 s. After a reload, a waiting question still shows in the history panel, but the button no longer has a badge.
 - `source` needs React 18 under a dev server. It comes from the debug information that React 18's development build keeps on its fibers. React 19 no longer records it, and production builds never did.
 
+## Upgrading from 2.0
+
+Since 2.1 the bridge prints a prompt as soon as it arrives, and the overlay offers cancel in the history panel instead of a 4 s window after the send. Old and new overlay and bridge work together in either combination. The 2.1 bridge also refuses requests from origins outside the allowlist with a 403, where 2.0 processed them and only withheld the CORS headers.
+
 ## Upgrading from v1
 
 Restart the bridge on the new `ui-bridge.mjs` and re-attach its Monitor before the new overlay or relay goes live. Against an old bridge:
 
 - a relay that checks ownership refuses every cancel and reply with a 403, because the old `GET /ui-prompt/<id>` doesn't name the author;
-- *cancel all* cancels the prompts but puts nothing back in the list, since the old cancel answers 204 without `inGrace`;
 - `items`, `context`, `source` and `commit` are ignored, and a block longer than 4000 characters reaches Claude cut off;
 - the history polls, because there is no `/ui-prompts/events`.
 

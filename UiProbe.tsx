@@ -264,18 +264,10 @@ interface HistoryEvent {
 }
 
 // What a list send left at the bridge: one entry per prompt, with the items it carried.
-interface SentPrompt {
-  eventId: string;
-  items: TodoItem[];
-}
-
-// Must match the bridge's GRACE_MS.
-const SENT_GRACE_MS = 4000;
-
 type Tone = 'waiting' | 'running' | 'question' | 'done' | 'error' | 'canceled';
 
 // Pure helper for the status pill (the stylesheet colours each tone).
-// waiting (cancel window), running (Claude acting), question (Claude waits for
+// waiting (the cancel window of bridges older than v2.1), running (Claude acting), question (Claude waits for
 // the author), done/error/canceled (terminal). Any custom status Claude pushes
 // is shown verbatim with the 'running' tone.
 function statusTone(status: string, emitted: boolean): { label: string; tone: Tone } {
@@ -634,7 +626,6 @@ export function UiProbe({
   const [todoBlock, setTodoBlock] = useState(() => readLocalStorage<boolean>(KEY_TODO_BLOCK, false));
   const [todoState, setTodoState] = useState<State>('idle');
   const [todoMessage, setTodoMessage] = useState('');
-  const [sentBatch, setSentBatch] = useState<SentPrompt[] | null>(null);
   const [authorLocal, setAuthorLocal] = useState(() => readLocalStorage<string>(KEY_AUTHOR, ''));
   const author = authorOverride ?? authorLocal;
   const setAuthor = setAuthorLocal;
@@ -649,7 +640,6 @@ export function UiProbe({
         : bridgeFetch(bridgeUrl || base, token, path, init),
     [mode, base, bridgeUrl, token, csrfToken],
   );
-  const [eventId, setEventId] = useState<string | null>(null);
   const [rectTick, setRectTick] = useState(0);
   // One side panel at a time: they all open at the same spot.
   const [panel, setPanel] = useState<Panel>(null);
@@ -707,7 +697,6 @@ export function UiProbe({
       if (e.altKey && (e.key === 'U' || e.key === 'u')) {
         setActive((v) => !v);
         setSelection(null);
-        setEventId(null);
         setState('idle');
       }
       if (e.key === 'Escape') {
@@ -838,11 +827,18 @@ export function UiProbe({
     [author, doFetch],
   );
 
+  const resetAll = useCallback(() => {
+    setSelection(null);
+    setPrompt('');
+    setState('idle');
+    setErrorMsg(null);
+    setActive(false);
+  }, []);
+
   const send = useCallback(async () => {
     if (!selection || !prompt.trim()) return;
     setState('sending');
     setErrorMsg(null);
-    setEventId(null);
     let dataURL: string | null = null;
     if (capture && loadCapture) {
       dataURL = await captureElement(selection.element, loadCapture);
@@ -864,19 +860,16 @@ export function UiProbe({
       );
       setRecents(next);
       writeLocalStorage(KEY_PROMPTS, next);
-      // Grace window: the card stays visible for a few seconds with a cancel
-      // button, so the user can undo an unintended send. After the delay the
-      // popup closes and the probe switches off on its own.
-      if (body.eventId) {
-        setEventId(body.eventId);
-        trackSent([body.eventId]);
-      }
-      setState('sent');
+      // The prompt is already with Claude: the popup closes and the history
+      // opens on it, where it can still be taken back with cancel.
+      if (body.eventId) trackSent([body.eventId]);
+      resetAll();
+      setPanel('history');
     } catch (e: unknown) {
       setState('error');
       setErrorMsg(String(e));
     }
-  }, [selection, prompt, capture, loadCapture, recent, postPrompt, trackSent]);
+  }, [selection, prompt, capture, loadCapture, recent, postPrompt, trackSent, resetAll]);
 
   // Todo mode: the note joins the list and the probe stays on for the next
   // element. The screenshot is taken now, while the element is still there.
@@ -907,8 +900,7 @@ export function UiProbe({
     if (todos.length === 0) return;
     setTodoState('sending');
     setTodoMessage('');
-    setSentBatch(null);
-    const batch: SentPrompt[] = [];
+    const batch: string[] = [];
     let sent = 0;
     let remark = '';
     try {
@@ -924,7 +916,7 @@ export function UiProbe({
           items: fitted.items,
         });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        batch.push({ eventId: await eventIdOf(response), items: list });
+        batch.push(await eventIdOf(response));
         sent = list.length;
         if (fitted.bare.length > 0) remark += `; over the size budget, sent without screenshot: ${fitted.bare.join(', ')}`;
         if (todos.length > sent) remark += `; a block holds ${MAX_BLOCK_ITEMS} items, the rest stays in the list`;
@@ -939,13 +931,13 @@ export function UiProbe({
             screenshot: item.screenshot ?? null,
           });
           if (!response.ok) throw new Error(`HTTP ${response.status} at item ${sent + 1}`);
-          batch.push({ eventId: await eventIdOf(response), items: [item] });
+          batch.push(await eventIdOf(response));
           sent += 1;
         }
       }
       setTodoState('sent');
       setTodoMessage((todoBlock ? `sent ${sent} item${sent > 1 ? 's' : ''} as one prompt` : `sent ${sent} prompt${sent > 1 ? 's' : ''}`) + remark);
-      // Their progress is followed in the history.
+      // Their progress is followed in the history, where each can be canceled.
       setPanel('history');
     } catch (e: unknown) {
       setTodoState('error');
@@ -953,81 +945,15 @@ export function UiProbe({
     } finally {
       // What already went out leaves the list, so a retry never sends it twice.
       setTodos((list) => list.slice(sent));
-      if (batch.length > 0) setSentBatch(batch);
-      trackSent(batch.map((sentPrompt) => sentPrompt.eventId));
+      trackSent(batch);
     }
-  }, [todos, todoBlock, postPrompt]);
+  }, [todos, todoBlock, postPrompt, trackSent]);
 
-  // The cancel offer of a list send lasts as long as the bridge holds the prompts back.
-  useEffect(() => {
-    if (!sentBatch) return;
-    const t = window.setTimeout(() => setSentBatch(null), SENT_GRACE_MS);
-    return () => window.clearTimeout(t);
-  }, [sentBatch]);
-
-  // Cancels every prompt of the last list send. Only the items the bridge
-  // confirms it never dispatched go back to the list.
-  const cancelBatch = useCallback(async () => {
-    if (!sentBatch) return;
-    setSentBatch(null);
-    const outcomes = await Promise.all(
-      sentBatch.map(async (sentPrompt) => {
-        try {
-          const response = await doFetch(`/ui-prompt/${sentPrompt.eventId}/cancel`, { method: 'POST' });
-          const body = (await response.json()) as { inGrace?: boolean };
-          return response.ok && body.inGrace === true;
-        } catch {
-          return false; // unreachable, or a bridge that does not say: assume dispatched
-        }
-      }),
-    );
-    const back = sentBatch.filter((_, i) => outcomes[i]).flatMap((sentPrompt) => sentPrompt.items);
-    const late = outcomes.filter((inGrace) => !inGrace).length;
-    setTodos((list) => [...back, ...list]);
-    setTodoState(late > 0 ? 'error' : 'idle');
-    setTodoMessage(
-      `canceled: ${back.length} item${back.length > 1 ? 's' : ''} back in the list` +
-        (late > 0 ? `; ${late} prompt${late > 1 ? 's' : ''} had already reached Claude and stay out` : ''),
-    );
-    setPanel('todo');
-  }, [sentBatch, doFetch]);
-
-  const resetAll = useCallback(() => {
-    setSelection(null);
-    setPrompt('');
-    setState('idle');
-    setEventId(null);
-    setErrorMsg(null);
-    setActive(false);
-  }, []);
-
-  const cancelSend = useCallback(async () => {
-    if (eventId) {
-      try {
-        const response = await doFetch(`/ui-prompt/${eventId}/cancel`, { method: 'POST' });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      } catch (e: unknown) {
-        // The prompt is still on its way: say so, do not close as if it were taken back.
-        setState('error');
-        setErrorMsg(`cancel failed (${String(e)}): the prompt is still sent`);
-        return;
-      }
-    }
-    resetAll();
-  }, [eventId, resetAll, doFetch]);
-
-  // Auto-close after the grace window if the user doesn't cancel.
-  useEffect(() => {
-    if (state !== 'sent') return;
-    const t = window.setTimeout(resetAll, SENT_GRACE_MS);
-    return () => window.clearTimeout(t);
-  }, [state, resetAll]);
 
   const closePopup = useCallback(() => {
     setSelection(null);
     setPrompt('');
     setState('idle');
-    setEventId(null);
     setErrorMsg(null);
   }, []);
 
@@ -1082,6 +1008,20 @@ export function UiProbe({
     historyRef.current?.querySelector('[data-tone="question"]')?.scrollIntoView({ block: 'nearest' });
   }, [panel, historyEvents]);
 
+  // Prompts go to Claude as soon as they are sent; this is how the author takes
+  // one back. The bridge tells Claude with [ui-prompt-cancel].
+  const cancelEvent = useCallback(
+    async (id: string) => {
+      try {
+        const response = await doFetch(`/ui-prompt/${id}/cancel`, { method: 'POST' });
+        setHistoryNote(response.ok ? '' : `cancel failed: HTTP ${response.status}`);
+      } catch (e: unknown) {
+        setHistoryNote(`cancel failed: ${String(e)}`);
+      }
+    },
+    [doFetch],
+  );
+
   const sendReply = useCallback(
     async (id: string, reply: string) => {
       try {
@@ -1119,15 +1059,6 @@ export function UiProbe({
       }
     },
     [postPrompt, trackSent],
-  );
-
-  const batchBanner = sentBatch && (
-    <div className="probui-banner probui-row probui-between" role="status">
-      <span className="probui-grow">List sent. Cancel takes back what Claude has not received yet.</span>
-      <button type="button" data-ui-probe className="probui-btn probui-btn-danger" onClick={() => void cancelBatch()}>
-        cancel all
-      </button>
-    </div>
   );
 
   return (
@@ -1194,7 +1125,6 @@ export function UiProbe({
               close
             </button>
           </header>
-          {batchBanner}
           <p className="probui-note">
             {flow === 'code'
               ? 'Code: each prompt goes to Claude as soon as you send it.'
@@ -1312,7 +1242,6 @@ export function UiProbe({
               close
             </button>
           </header>
-          {batchBanner}
           {historyNote && (
             <p className="probui-status" data-state="error">
               {historyNote}
@@ -1326,6 +1255,7 @@ export function UiProbe({
                 const tone = statusTone(evt.status, evt.emitted);
                 const notes = evt.items?.map((item) => item.note) ?? todoBlockNotes(evt.prompt);
                 const commit = evt.commit ?? '';
+                const mine = evt.eventId in ownSent || (author.trim() !== '' && evt.author === author.trim());
                 return (
                   <li key={evt.eventId} className="probui-event" data-tone={tone.tone}>
                     <div className="probui-row probui-row-wrap">
@@ -1374,6 +1304,20 @@ export function UiProbe({
                     )}
                     {evt.status === 'question' && (
                       <ReplyBox onReply={(reply) => sendReply(evt.eventId, reply)} />
+                    )}
+                    {mine && !TERMINAL.has(evt.status) && (
+                      <div className="probui-row">
+                        <span className="probui-grow" />
+                        <button
+                          type="button"
+                          data-ui-probe
+                          className="probui-btn probui-btn-small probui-btn-danger"
+                          onClick={() => void cancelEvent(evt.eventId)}
+                          title="Take this prompt back: Claude is told to stop"
+                        >
+                          cancel
+                        </button>
+                      </div>
                     )}
                     {tone.tone === 'done' && COMMIT.test(commit) && (
                       <div className="probui-row">
@@ -1508,36 +1452,22 @@ export function UiProbe({
             <div className="probui-row probui-between">
               <span className="probui-status probui-grow" data-state={state}>
                 {state === 'sending' && (flow === 'todo' ? 'capturing…' : 'sending…')}
-                {state === 'sent' && 'sent — cancel to undo'}
                 {state === 'error' && (errorMsg || 'error')}
                 {state === 'idle' &&
                   (flow === 'todo' ? `Cmd+Enter to add · ${todos.length} in the list` : 'Cmd+Enter to send')}
               </span>
-              {state === 'sent' ? (
-                <button
-                  type="button"
-                  data-ui-probe
-                  className="probui-btn probui-btn-danger"
-                  onClick={() => void cancelSend()}
-                >
-                  cancel
-                </button>
-              ) : (
-                <>
-                  <button type="button" data-ui-probe className="probui-btn" onClick={closePopup}>
-                    close
-                  </button>
-                  <button
-                    type="button"
-                    data-ui-probe
-                    className="probui-btn probui-btn-primary"
-                    onClick={() => (flow === 'todo' ? void addTodo() : void send())}
-                    disabled={!prompt.trim() || state === 'sending'}
-                  >
-                    {flow === 'todo' ? 'add to list' : 'send'}
-                  </button>
-                </>
-              )}
+              <button type="button" data-ui-probe className="probui-btn" onClick={closePopup}>
+                close
+              </button>
+              <button
+                type="button"
+                data-ui-probe
+                className="probui-btn probui-btn-primary"
+                onClick={() => (flow === 'todo' ? void addTodo() : void send())}
+                disabled={!prompt.trim() || state === 'sending'}
+              >
+                {flow === 'todo' ? 'add to list' : 'send'}
+              </button>
             </div>
           </div>
         </>
